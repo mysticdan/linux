@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config OBJECT_REGISTRY
+    bool "Object Registry"
+    help
+        Enable the object registry library.
+
+config OBJECT_REGISTRY_KUNIT_TEST
+    bool "Object Registry KUnit Test"
+    depends on OBJECT_REGISTRY && KUNIT=y
+    help
+        Enable the object registry KUnit test.
