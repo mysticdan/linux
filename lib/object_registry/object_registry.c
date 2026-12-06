@@ -6,48 +6,29 @@
 #include <linux/printk.h>
 #include <linux/string.h>
 
-int object_registry_get_id(struct list_head *head, u64 *out_id)
-{
-    if (!head || !out_id){
-        pr_err("list_head or out_id is NULL: head=%p, out_id=%p\n", head, out_id);
-        return -EINVAL;
-    }
-    
-    if (list_empty(head)){
-        *out_id = 0;
-        pr_info("List is empty, returning ID 0\n");
-        return 0;
-    }
-
-    struct object_registry *entry;
-
-    u64 max_id = 0;
-
-    list_for_each_entry(entry, head, node) {
-        if (entry->id > max_id)
-            max_id = entry->id;
-    }
-
-    *out_id = max_id + 1;
-
-    pr_info("Last entry ID: %llu, returning next ID: %llu\n", max_id, *out_id);
-
-    return 0;
-}
-
-int object_registry_insert(char const *name, struct list_head *head)
+int object_registry_insert(u64 id, char const *name, struct list_head *head)
 {
     if (!head || !name){
         pr_err("list_head or name is NULL: head=%p, name=%p\n", head, name);
         return -EINVAL;
     }
 
-    u64 id;
-    int ret = object_registry_get_id(head, &id);
-    if (ret != 0)
-        return ret;
+    if (id < 0 || id > U64_MAX){
+        pr_err("Invalid ID range: %llu\n", id);
+        return -EINVAL;
+    }
 
-    struct object_registry *entry = kzalloc(sizeof(struct object_registry), GFP_KERNEL);
+    struct object_registry *entry;
+    int ret = object_registry_find(id, head, &entry);
+    if (ret == 0) {
+        pr_warn("Entry with ID=%llu already exists, skipping insertion\n", id);
+        return -EEXIST;
+    } else if (ret != -ENOENT) {
+        pr_err("Error occurred while searching for ID=%llu: %d\n", id, ret);
+        return ret;
+    }
+
+    entry = kzalloc(sizeof(struct object_registry), GFP_KERNEL);
     if (!entry){
         pr_err("Failed to allocate memory for object_registry entry\n");
         return -ENOMEM;
@@ -62,7 +43,6 @@ int object_registry_insert(char const *name, struct list_head *head)
     }
     INIT_LIST_HEAD(&entry->node);
     list_add_tail(&entry->node, head);
-    pr_info("Inserted entry: ID=%llu, Name=%s\n", entry->id, entry->name);
 
     return 0;
 }
@@ -79,7 +59,6 @@ int object_registry_find(u64 id, struct list_head *head, struct object_registry 
     list_for_each_entry(entry, head, node) {
         if (entry->id == id) {
             *out = entry;
-            pr_info("Found entry: ID=%llu, Name=%s\n", entry->id, entry->name);
             return 0;
         }
     }
@@ -102,7 +81,6 @@ int object_registry_remove(u64 id, struct list_head *head)
             list_del(&entry->node);
             kfree(entry->name);
             kfree(entry);
-            pr_info("Removed entry with ID=%llu\n", id);
             return 0;
         }
     }
@@ -126,7 +104,6 @@ int object_registry_count(struct list_head *head, u64 *out_count)
     }
 
     *out_count = count;
-    pr_info("Counted %llu entries in the list\n", count);
     return 0;
 }
 
@@ -145,6 +122,5 @@ int object_registry_clear(struct list_head *head)
         kfree(entry);
     }
 
-    pr_info("Cleared all entries from the list\n");
     return 0;
 }
