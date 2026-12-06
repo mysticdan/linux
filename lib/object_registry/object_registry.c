@@ -12,9 +12,8 @@ int object_registry_insert(u64 id, char const *name, struct list_head *head)
         pr_err("list_head or name is NULL: head=%p, name=%p\n", head, name);
         return -EINVAL;
     }
-
-    if (id < 0 || id > U64_MAX){
-        pr_err("Invalid ID range: %llu\n", id);
+    if (name[0] == '\0') {
+        pr_err("name is empty string\n");
         return -EINVAL;
     }
 
@@ -63,7 +62,7 @@ int object_registry_find(u64 id, struct list_head *head, struct object_registry 
         }
     }
 
-    pr_info("Entry with ID=%llu not found\n", id);
+    *out = NULL;
     return -ENOENT;
 }
 
@@ -85,7 +84,6 @@ int object_registry_remove(u64 id, struct list_head *head)
         }
     }
 
-    pr_info("Entry with ID=%llu not found for removal\n", id);
     return -ENOENT;
 }
 

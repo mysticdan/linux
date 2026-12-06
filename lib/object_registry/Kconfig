@@ -7,6 +7,6 @@ config OBJECT_REGISTRY
 
 config OBJECT_REGISTRY_KUNIT_TEST
     bool "Object Registry KUnit Test"
-    depends on OBJECT_REGISTRY && KUNIT=y
+    depends on OBJECT_REGISTRY && KUNIT=y && FAILSLAB
     help
         Enable the object registry KUnit test.
