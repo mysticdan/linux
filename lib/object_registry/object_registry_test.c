@@ -82,6 +82,11 @@ static void object_registry_test_insert_duplicate(struct kunit *test)
         snprintf(expected_name, sizeof(expected_name), "Object_%llu", i);
         KUNIT_ASSERT_STREQ(test, entry->name, expected_name);
     }
+
+    u64 count;
+    int ret = object_registry_count(head, &count);
+    KUNIT_ASSERT_EQ(test, ret, 0);
+    KUNIT_ASSERT_EQ(test, count, 100);
 }
 
 static void object_registry_test_remove(struct kunit *test)
@@ -186,7 +191,7 @@ static void object_registry_test_iteration(struct kunit *test)
         KUNIT_ASSERT_STREQ(test, entry->name, expected_name);
         expected_id++;
     }
-    
+
     KUNIT_ASSERT_EQ(test, expected_id, 100);
 }
 
