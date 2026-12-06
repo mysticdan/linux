@@ -2,98 +2,241 @@
 
 #include <kunit/test.h>
 #include "object_registry.h"
+#include <linux/sched.h>
 
-static void object_registry_test_all(struct kunit *test)
+static int object_registry_init(struct kunit *test)
 {
-    LIST_HEAD(head);
+    struct list_head *head = kzalloc(sizeof(struct list_head), GFP_KERNEL);
+    if (!head)
+        return -ENOMEM;
 
-    // Test insertion
-    for (int i = 0; i < 100; i++) {
+    INIT_LIST_HEAD(head);
+
+    test->priv = head;
+
+    return 0;
+}
+
+static void object_registry_exit(struct kunit *test)
+{
+    struct list_head *head = test->priv;
+
+    object_registry_clear(head);
+
+    kfree(head);
+}
+
+static void object_registry_test_insert_and_find(struct kunit *test)
+{
+    struct list_head *head = test->priv;
+
+    for (u64 i = 0; i < 100; i++) {
         char name[20];
-        snprintf(name, sizeof(name), "Object_%d", i);
-        KUNIT_ASSERT_EQ(test, object_registry_insert(name, &head), 0);
+        snprintf(name, sizeof(name), "Object_%llu", i);
+        int ret = object_registry_insert(i, name, head);
+        KUNIT_ASSERT_EQ(test, ret, 0);
     }
 
-    // Test finding entries
+    for (u64 i = 0; i < 100; i++) {
+        struct object_registry *entry;
+        int ret = object_registry_find(i, head, &entry);
+        KUNIT_ASSERT_EQ(test, ret, 0);
+        KUNIT_ASSERT_NOT_NULL(test, entry);
+        KUNIT_ASSERT_EQ(test, entry->id, i);
+        char expected_name[20];
+        snprintf(expected_name, sizeof(expected_name), "Object_%llu", i);
+        KUNIT_ASSERT_STREQ(test, entry->name, expected_name);
+    }
+
+    // Test finding a non-existent entry
     struct object_registry *entry;
-    for (int i = 0; i < 100; i++) {
-        KUNIT_ASSERT_EQ(test, object_registry_find(i, &head, &entry), 0);
-        KUNIT_ASSERT_EQ(test, entry->id, i);
-        char expected_name[20];
-        snprintf(expected_name, sizeof(expected_name), "Object_%d", i);
-        KUNIT_ASSERT_STREQ(test, entry->name, expected_name);
-    }
-    entry = NULL;
+    int ret = object_registry_find(200, head, &entry);
+    KUNIT_ASSERT_EQ(test, ret, -ENOENT);
+}
 
-    // Test counting entries
-    u64 count;
-    KUNIT_ASSERT_EQ(test, object_registry_count(&head, &count), 0);
-    KUNIT_ASSERT_EQ(test, count, 100);
+static void object_registry_test_insert_duplicate(struct kunit *test)
+{
+    struct list_head *head = test->priv;
 
-    // Test Remove first 10
-    for (int i = 0; i < 10; i++) {
-        KUNIT_ASSERT_EQ(test, object_registry_remove(i, &head), 0);
-    }
-    KUNIT_ASSERT_EQ(test, object_registry_count(&head, &count), 0);
-    KUNIT_ASSERT_EQ(test, count, 90);
-    // Test Remove middle 10
-    for (int i = 40; i < 50; i++) {
-        KUNIT_ASSERT_EQ(test, object_registry_remove(i, &head), 0);
-    }
-    KUNIT_ASSERT_EQ(test, object_registry_count(&head, &count), 0);
-    KUNIT_ASSERT_EQ(test, count, 80);
-    // Test Remove last 10
-    for (int i = 90; i < 100; i++) {
-        KUNIT_ASSERT_EQ(test, object_registry_remove(i, &head), 0);
-    }
-    KUNIT_ASSERT_EQ(test, object_registry_count(&head, &count), 0);
-    KUNIT_ASSERT_EQ(test, count, 70);
+    int ret = object_registry_insert(1, "Object_1", head);
+    KUNIT_ASSERT_EQ(test, ret, 0);
 
-    // Test finding removed entries
-    for (int i = 0; i < 10; i++) {
-        KUNIT_ASSERT_EQ(test, object_registry_find(i, &head, &entry), -ENOENT);
-    }
-    for (int i = 40; i < 50; i++) {
-        KUNIT_ASSERT_EQ(test, object_registry_find(i, &head, &entry), -ENOENT);
-    }
-    for (int i = 90; i < 100; i++) {
-        KUNIT_ASSERT_EQ(test, object_registry_find(i, &head, &entry), -ENOENT);
-    }
-    entry = NULL;
+    ret = object_registry_insert(1, "Object_1_Duplicate", head);
+    KUNIT_ASSERT_EQ(test, ret, -EEXIST);
+}
 
-    // Test insert after removal
-    for (int i = 90; i < 110; i++) {
+static void object_registry_test_remove(struct kunit *test)
+{
+    struct list_head *head = test->priv;
+
+    int ret = object_registry_insert(1, "Object_1", head);
+    KUNIT_ASSERT_EQ(test, ret, 0);
+
+    ret = object_registry_remove(1, head);
+    KUNIT_ASSERT_EQ(test, ret, 0);
+
+    struct object_registry *entry;
+    ret = object_registry_find(1, head, &entry);
+    KUNIT_ASSERT_EQ(test, ret, -ENOENT);
+}
+
+static void object_registry_test_count(struct kunit *test)
+{
+    struct list_head *head = test->priv;
+
+    for (u64 i = 0; i < 10; i++) {
         char name[20];
-        snprintf(name, sizeof(name), "Object_%d", i);
-        KUNIT_ASSERT_EQ(test, object_registry_insert(name, &head), 0);
+        snprintf(name, sizeof(name), "Object_%llu", i);
+        int ret = object_registry_insert(i, name, head);
+        KUNIT_ASSERT_EQ(test, ret, 0);
     }
-    
-    for (int i = 90; i < 110; i++) {
-        KUNIT_ASSERT_EQ(test, object_registry_find(i, &head, &entry), 0);
-        KUNIT_ASSERT_EQ(test, entry->id, i);
+
+    u64 count;
+    int ret = object_registry_count(head, &count);
+    KUNIT_ASSERT_EQ(test, ret, 0);
+    KUNIT_ASSERT_EQ(test, count, 10);
+
+    // Remove an entry and check the count again
+    ret = object_registry_remove(5, head);
+    KUNIT_ASSERT_EQ(test, ret, 0);
+
+    ret = object_registry_count(head, &count);
+    KUNIT_ASSERT_EQ(test, ret, 0);
+    KUNIT_ASSERT_EQ(test, count, 9);
+}
+
+static void object_registry_test_iteration(struct kunit *test)
+{
+    struct list_head *head = test->priv;
+
+    for (u64 i = 0; i < 100; i++) {
+        char name[20];
+        snprintf(name, sizeof(name), "Object_%llu", i);
+        int ret = object_registry_insert(i, name, head);
+        KUNIT_ASSERT_EQ(test, ret, 0);
+    }
+
+    u64 expected_id = 0;
+    struct object_registry *entry;
+    list_for_each_entry(entry, head, node) {
+        KUNIT_ASSERT_EQ(test, entry->id, expected_id);
         char expected_name[20];
-        snprintf(expected_name, sizeof(expected_name), "Object_%d", i);
+        snprintf(expected_name, sizeof(expected_name), "Object_%llu", expected_id);
         KUNIT_ASSERT_STREQ(test, entry->name, expected_name);
+        expected_id++;
     }
-    entry = NULL;
+}
 
-    KUNIT_ASSERT_EQ(test, object_registry_count(&head, &count), 0);
-    KUNIT_ASSERT_EQ(test, count, 90); // 70 remaining
+static void object_registry_test_clear(struct kunit *test)
+{
+    struct list_head *head = test->priv;
 
-    // Test clearing the registry
-    KUNIT_ASSERT_EQ(test, object_registry_clear(&head), 0);
-    KUNIT_ASSERT_EQ(test, object_registry_count(&head, &count), 0);
+    for (u64 i = 0; i < 10; i++) {
+        char name[20];
+        snprintf(name, sizeof(name), "Object_%llu", i);
+        int ret = object_registry_insert(i, name, head);
+        KUNIT_ASSERT_EQ(test, ret, 0);
+    }
+
+    u64 count;
+    int ret = object_registry_count(head, &count);
+    KUNIT_ASSERT_EQ(test, ret, 0);
+    KUNIT_ASSERT_EQ(test, count, 10);
+
+    ret = object_registry_clear(head);
+    KUNIT_ASSERT_EQ(test, ret, 0);
+
+    ret = object_registry_count(head, &count);
+    KUNIT_ASSERT_EQ(test, ret, 0);
     KUNIT_ASSERT_EQ(test, count, 0);
-    KUNIT_ASSERT_NULL(test, entry);
+}
+
+static void object_registry_test_id_reuse(struct kunit *test)
+{
+    struct list_head *head = test->priv;
+
+    for (u64 i = 0; i < 100; i++) {
+        char name[20];
+        snprintf(name, sizeof(name), "Object_%llu", i);
+        int ret = object_registry_insert(i, name, head);
+        KUNIT_ASSERT_EQ(test, ret, 0);
+    }
+
+    for (u64 i = 0; i < 10; i++) {
+        int ret = object_registry_remove(i, head);
+        KUNIT_ASSERT_EQ(test, ret, 0);
+    }
+
+    for (u64 i = 0; i < 10; i++) {
+        char name[20];
+        snprintf(name, sizeof(name), "Object_%llu", i);
+        int ret = object_registry_insert(i, name, head);
+        KUNIT_ASSERT_EQ(test, ret, 0);
+    }
+}
+
+static void object_registry_test_invalid_inputs(struct kunit *test)
+{
+    struct list_head *head = test->priv;
+
+    // Test inserting with NULL head
+    int ret = object_registry_insert(1, "Object_1", NULL);
+    KUNIT_ASSERT_EQ(test, ret, -EINVAL);
+
+    // Test finding with NULL head
+    struct object_registry *entry;
+    ret = object_registry_find(1, NULL, &entry);
+    KUNIT_ASSERT_EQ(test, ret, -EINVAL);
+
+    // Test finding with NULL out pointer
+    ret = object_registry_find(1, head, NULL);
+    KUNIT_ASSERT_EQ(test, ret, -EINVAL);
+
+    // Test removing with NULL head
+    ret = object_registry_remove(1, NULL);
+    KUNIT_ASSERT_EQ(test, ret, -EINVAL);
+
+    // Test counting with NULL head
+    u64 count;
+    ret = object_registry_count(NULL, &count);
+    KUNIT_ASSERT_EQ(test, ret, -EINVAL);
+
+    // Test counting with NULL out_count pointer
+    ret = object_registry_count(head, NULL);
+    KUNIT_ASSERT_EQ(test, ret, -EINVAL);
+
+    // Test clearing with NULL head
+    ret = object_registry_clear(NULL);
+    KUNIT_ASSERT_EQ(test, ret, -EINVAL);
+}
+
+static void object_registry_test_allocation_failure(struct kunit *test)
+{
+    struct list_head *head = test->priv;
+
+    current->fail_nth = 1; // Fail the first allocation
+    int ret = object_registry_insert(1, "Object_1", head);
+    KUNIT_ASSERT_EQ(test, ret, -ENOMEM);
+    current->fail_nth = 0; // Reset allocation failure
 }
 
 static struct kunit_case object_registry_test_cases[] = {
-    KUNIT_CASE(object_registry_test_all),
+    KUNIT_CASE(object_registry_test_insert_and_find),
+    KUNIT_CASE(object_registry_test_insert_duplicate),
+    KUNIT_CASE(object_registry_test_remove),
+    KUNIT_CASE(object_registry_test_count),
+    KUNIT_CASE(object_registry_test_iteration),
+    KUNIT_CASE(object_registry_test_clear),
+    KUNIT_CASE(object_registry_test_id_reuse),
+    KUNIT_CASE(object_registry_test_invalid_inputs),
+    KUNIT_CASE(object_registry_test_allocation_failure),
     {}
 };
 
 static struct kunit_suite object_registry_test_suite = {
     .name = "object_registry",
+    .init = object_registry_init,
+    .exit = object_registry_exit,
     .test_cases = object_registry_test_cases,
 };
 
