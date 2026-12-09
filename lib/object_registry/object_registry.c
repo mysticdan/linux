@@ -5,120 +5,143 @@
 #include <linux/errno.h>
 #include <linux/printk.h>
 #include <linux/string.h>
+#include <linux/container_of.h>
 
-int object_registry_insert(u64 id, char const *name, struct list_head *head)
+int object_registry_insert(u64 id, char const *name, struct registry_manager *mgr)
 {
-    if (!head || !name){
-        pr_err("list_head or name is NULL: head=%p, name=%p\n", head, name);
-        return -EINVAL;
-    }
-    if (name[0] == '\0') {
-        pr_err("name is empty string\n");
-        return -EINVAL;
-    }
+	if (!mgr || !name) {
+		pr_err("registry_manager or name is NULL: mgr=%p, name=%p\n", mgr, name);
+		return -EINVAL;
+	}
+	if (name[0] == '\0') {
+		pr_err("name is empty string\n");
+		return -EINVAL;
+	}
 
-    struct object_registry *entry;
-    int ret = object_registry_find(id, head, &entry);
-    if (ret == 0) {
-        pr_warn("Entry with ID=%llu already exists, skipping insertion\n", id);
-        return -EEXIST;
-    } else if (ret != -ENOENT) {
-        pr_err("Error occurred while searching for ID=%llu: %d\n", id, ret);
-        return ret;
-    }
+	struct object_registry *entry;
 
-    entry = kzalloc(sizeof(struct object_registry), GFP_KERNEL);
-    if (!entry){
-        pr_err("Failed to allocate memory for object_registry entry\n");
-        return -ENOMEM;
-    }
+	entry = kzalloc_obj(struct object_registry, GFP_KERNEL);
+	if (!entry) {
+		pr_err("Failed to allocate memory for object_registry entry\n");
+		return -ENOMEM;
+	}
+	entry->id = id;
+	entry->name = kstrdup(name, GFP_KERNEL);
+	if (!entry->name) {
+		pr_err("Failed to allocate memory for name string\n");
+		kfree(entry);
+		return -ENOMEM;
+	}
+	INIT_LIST_HEAD(&entry->node);
+	kref_init(&entry->refcount);
 
-    entry->id = id;
-    entry->name = kstrdup(name, GFP_KERNEL);
-    if (!entry->name){
-        pr_err("Failed to allocate memory for name string\n");
-        kfree(entry);
-        return -ENOMEM;
-    }
-    INIT_LIST_HEAD(&entry->node);
-    list_add_tail(&entry->node, head);
+	mutex_lock(&mgr->lock);
+	struct object_registry *existing_entry;
 
-    return 0;
+	list_for_each_entry(existing_entry, &mgr->head, node) {
+		if (existing_entry->id == id) {
+			mutex_unlock(&mgr->lock);
+			kfree(entry->name);
+			kfree(entry);
+			return -EEXIST;
+		}
+	}
+	list_add_tail(&entry->node, &mgr->head);
+	mutex_unlock(&mgr->lock);
+
+	return 0;
 }
 
-int object_registry_find(u64 id, struct list_head *head, struct object_registry **out)
+int object_registry_find(u64 id, struct registry_manager *mgr, struct object_registry **out)
 {
-    if (!head || !out){
-        pr_err("list_head or out is NULL: head=%p, out=%p\n", head, out);
-        return -EINVAL;
-    }
+	if (!mgr || !out) {
+		pr_err("registry_manager or out is NULL: mgr=%p, out=%p\n", mgr, out);
+		return -EINVAL;
+	}
 
-    struct object_registry *entry;
+	struct object_registry *entry;
 
-    list_for_each_entry(entry, head, node) {
-        if (entry->id == id) {
-            *out = entry;
-            return 0;
-        }
-    }
+	mutex_lock(&mgr->lock);
+	list_for_each_entry(entry, &mgr->head, node) {
+		if (entry->id == id) {
+			kref_get(&entry->refcount);
+			*out = entry;
+			mutex_unlock(&mgr->lock);
+			return 0;
+		}
+	}
 
-    *out = NULL;
-    return -ENOENT;
+	*out = NULL;
+	mutex_unlock(&mgr->lock);
+	return -ENOENT;
 }
 
-int object_registry_remove(u64 id, struct list_head *head)
+void object_registry_release(struct kref *ref)
 {
-    if (!head){
-        pr_err("list_head is NULL: head=%p\n", head);
-        return -EINVAL;
-    }
+	struct object_registry *entry = container_of(ref, struct object_registry, refcount);
 
-    struct object_registry *entry;
-
-    list_for_each_entry(entry, head, node) {
-        if (entry->id == id) {
-            list_del(&entry->node);
-            kfree(entry->name);
-            kfree(entry);
-            return 0;
-        }
-    }
-
-    return -ENOENT;
+	kfree(entry->name);
+	kfree(entry);
 }
 
-int object_registry_count(struct list_head *head, u64 *out_count)
+int object_registry_remove(u64 id, struct registry_manager *mgr)
 {
-    if (!head || !out_count){
-        pr_err("list_head or out_count is NULL: head=%p, out_count=%p\n", head, out_count);
-        return -EINVAL;
-    }
+	if (!mgr) {
+		pr_err("registry_manager is NULL: mgr=%p\n", mgr);
+		return -EINVAL;
+	}
 
-    u64 count = 0;
-    struct object_registry *entry;
+	struct object_registry *entry;
 
-    list_for_each_entry(entry, head, node) {
-        count++;
-    }
+	mutex_lock(&mgr->lock);
+	list_for_each_entry(entry, &mgr->head, node) {
+		if (entry->id == id) {
+			list_del(&entry->node);
+			mutex_unlock(&mgr->lock);
+			kref_put(&entry->refcount, object_registry_release);
+			return 0;
+		}
+	}
 
-    *out_count = count;
-    return 0;
+	mutex_unlock(&mgr->lock);
+	return -ENOENT;
 }
 
-int object_registry_clear(struct list_head *head)
+int object_registry_count(struct registry_manager *mgr, u64 *out_count)
 {
-    if (!head){
-        pr_err("list_head is NULL: head=%p\n", head);
-        return -EINVAL;
-    }
+	if (!mgr || !out_count) {
+		pr_err("registry_manager or out_count is NULL: mgr=%p, out_count=%p\n", mgr, out_count);
+		return -EINVAL;
+	}
 
-    struct object_registry *entry, *tmp;
+	u64 count = 0;
+	struct object_registry *entry;
 
-    list_for_each_entry_safe(entry, tmp, head, node) {
-        list_del(&entry->node);
-        kfree(entry->name);
-        kfree(entry);
-    }
+	mutex_lock(&mgr->lock);
+	list_for_each_entry(entry, &mgr->head, node) {
+		count++;
+	}
+	mutex_unlock(&mgr->lock);
 
-    return 0;
+	*out_count = count;
+	return 0;
+}
+
+int object_registry_clear(struct registry_manager *mgr)
+{
+	if (!mgr) {
+		pr_err("registry_manager is NULL: mgr=%p\n", mgr);
+		return -EINVAL;
+	}
+
+	struct object_registry *entry, *tmp;
+
+	mutex_lock(&mgr->lock);
+	list_for_each_entry_safe(entry, tmp, &mgr->head, node) {
+		list_del(&entry->node);
+		kref_put(&entry->refcount, object_registry_release);
+	}
+	mutex_unlock(&mgr->lock);
+
+	return 0;
 }
