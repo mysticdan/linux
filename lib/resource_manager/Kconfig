@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config RESOURCE_MANAGER
+	bool "Resource Manager"
+	help
+	  Enable the resource manager library for reference-counted buffers
+	  owned by registered clients. The manager enforces a shared quota
+	  and a per-client quota. Each handle includes a generation to
+	  detect reuse of an allocation slot.
+
+config RESOURCE_MANAGER_KUNIT_TEST
+	bool "Resource Manager KUnit tests" if !KUNIT_ALL_TESTS
+	depends on RESOURCE_MANAGER && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Test client registration, buffer ownership and quotas, allocation
+	  failures, and concurrent accesses to the resource manager. The
+	  tests run through KUnit and can be used with sanitizers for
+	  additional checks of memory safety and synchronization.

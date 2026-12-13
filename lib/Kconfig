@@ -589,6 +589,7 @@ config LWQ_TEST
 	  Run boot-time test of light-weight queuing.
 
 source "lib/object_registry/Kconfig"
+source "lib/resource_manager/Kconfig"
 
 endmenu
 
