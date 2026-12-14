@@ -42,17 +42,6 @@ int resource_manager_get(struct resource_manager *manager)
 static void resource_manager_release(struct kref *ref)
 {
 	struct resource_manager *manager = container_of(ref, struct resource_manager, refcount);
-
-	xa_for_each(&manager->clients, id, client) {
-		mutex_lock(&manager->lock);
-		xa_erase(&manager->clients, id);
-		mutex_unlock(&manager->lock);
-		client_clear(client);
-	}
-
-	mutex_lock(&manager->lock);
-	xa_destroy(&manager->clients);
-	mutex_unlock(&manager->lock);
 	
 	kfree(manager);
 }
@@ -82,7 +71,14 @@ int resource_manager_clear(struct resource_manager *manager)
 	mutex_lock(&manager->lock);
 	manager->active = false;
 	mutex_unlock(&manager->lock);
-	
+
+	xa_for_each(&manager->clients, id, client) {
+		mutex_lock(&manager->lock);
+		xa_erase(&manager->clients, client->client_id);
+		mutex_unlock(&manager->lock);
+		client_clear(client);
+	}
+
 	resource_manager_put(manager);
 
 	return 0;
@@ -161,16 +157,6 @@ static void client_release(struct kref *ref)
 {
 	struct registered_client *client = container_of(ref, struct registered_client, refcount);
 
-	xa_for_each(&client->handlers, id, buffer) {
-		mutex_lock(&client->lock);
-		xa_erase(&client->handlers, id);
-		mutex_unlock(&client->lock);
-		object_buffer_put(buffer);
-	}
-	mutex_lock(&client->lock);
-	xa_destroy(&client->handlers);
-	mutex_unlock(&client->lock);
-
 	manager_put(client->manager);
 
 	kfree(client);
@@ -207,6 +193,13 @@ int client_clear(struct registered_client *client)
 	
 	mutex_unlock(&client->lock);
 	mutex_unlock(&manager->lock);
+
+	xa_for_each(&client->handlers, id, buffer) {
+		mutex_lock(&client->lock);
+		xa_erase(&client->handlers, id);
+		mutex_unlock(&client->lock);
+		object_buffer_put(buffer);
+	}
 
 	client_put(client);
 
@@ -375,8 +368,8 @@ static void object_buffer_release(struct kref *ref)
 
 	mutex_lock(&buffer->client->manager->lock);
 	mutex_lock(&buffer->client->lock);
-	buffer->client->resource_count--;
 	buffer->client->manager->buffer_count--;
+	buffer->client->resource_count--;
 	mutex_unlock(&buffer->client->lock);
 	mutex_unlock(&buffer->client->manager->lock);
 

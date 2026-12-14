@@ -25,7 +25,7 @@ struct resource_manager {
 struct registered_client {
 	u32 client_id;
 	u32 resource_count;
-	u64 generation_counter;
+	u32 generation_counter;
 	bool active;
 
 	struct xarray handlers;
