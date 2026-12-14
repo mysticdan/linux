@@ -2,19 +2,27 @@
 
 #include "resource_manager.h"
 
-int resource_manager_init(struct resource_manager *manager)
+int resource_manager_init(struct resource_manager **out_manager)
 {
-	if (!manager) {
-		pr_err("resource_manager is NULL\n");
+	if (!out_manager) {
+		pr_err("out_manager is NULL\n");
 		return -EINVAL;
+	}
+
+	struct resource_manager *manager = kzalloc_obj(struct resource_manager, GFP_KERNEL);
+	if (!manager) {
+		pr_err("Failed to allocate memory for resource_manager\n");
+		*out_manager = NULL;
+		return -ENOMEM;
 	}
 
 	xa_init_flags(&manager->clients, XA_FLAGS_ALLOC);
 	manager->buffer_count = 0;
-	manager->client_count = 0;
 	kref_init(&manager->refcount);
 	manager->active = true;
 	mutex_init(&manager->lock);
+
+	*out_manager = manager;
 
 	return 0;
 }
@@ -31,7 +39,7 @@ int resource_manager_get(struct resource_manager *manager)
 	return 0;
 }
 
-void resource_manager_release(struct kref *ref)
+static void resource_manager_release(struct kref *ref)
 {
 	struct resource_manager *manager = container_of(ref, struct resource_manager, refcount);
 
@@ -119,17 +127,19 @@ int client_register(struct resource_manager *manager, struct registered_client *
 	}
 
 	int ret = xa_alloc(&manager->clients, &client->client_id, client, xa_limit_32b, GFP_KERNEL);
-
-	mutex_unlock(&manager->lock);
-
 	if (ret < 0) {
+		mutex_unlock(&manager->lock);
 		pr_err("Failed to store xarray entry for registered_client\n");
 		kfree(client);
 		*out_client = NULL;
 		return ret;
 	}
-	
+
+	manager_get(manager);
 	client_get(client);
+	
+	mutex_unlock(&manager->lock);
+	
 	*out_client = client; 
 
 	return 0;
@@ -147,7 +157,7 @@ int client_get(struct registered_client *client)
 	return 0;
 }
 
-void client_release(struct kref *ref)
+static void client_release(struct kref *ref)
 {
 	struct registered_client *client = container_of(ref, struct registered_client, refcount);
 
@@ -160,6 +170,8 @@ void client_release(struct kref *ref)
 	mutex_lock(&client->lock);
 	xa_destroy(&client->handlers);
 	mutex_unlock(&client->lock);
+
+	manager_put(client->manager);
 
 	kfree(client);
 }
@@ -191,9 +203,6 @@ int client_clear(struct registered_client *client)
 	mutex_lock(&client->lock);
 	
 	xa_erase(&manager->clients, client->client_id);
-	manager->client_count--;
-	manager->buffer_count -= client->resource_count;
-	client->resource_count = 0;
 	client->active = false;
 	
 	mutex_unlock(&client->lock);
@@ -230,6 +239,7 @@ int resource_alloc(struct registered_client *client, const char *data, u64 **out
 	}
 
 	strscpy(buffer->data, data, RESOURCE_OBJECT_BUFFER_MAX_SIZE);
+	buffer->client = client;
 	kref_init(&buffer->refcount);
 
 	u64 *handler = kzalloc_obj(u64, GFP_KERNEL);
@@ -284,6 +294,8 @@ int resource_alloc(struct registered_client *client, const char *data, u64 **out
 	manager->buffer_count++;
 	client->resource_count++;
 
+	client_get(client);
+
 	mutex_unlock(&client->lock);
 	mutex_unlock(&manager->lock);
 
@@ -336,9 +348,9 @@ int resource_get(struct registered_client *client, u64 handler, struct resource_
 		return -EINVAL;
 	}
 
-	mutex_unlock(&client->lock);
-
 	object_buffer_get(buffer);
+	
+	mutex_unlock(&client->lock);
 
 	*out_buffer = buffer;
 
@@ -357,9 +369,18 @@ int object_buffer_get(struct resource_object_buffer *buffer)
 	return 0;
 }
 
-void object_buffer_release(struct kref *ref)
+static void object_buffer_release(struct kref *ref)
 {
 	struct resource_object_buffer *buffer = container_of(ref, struct resource_object_buffer, refcount);
+
+	mutex_lock(&buffer->client->manager->lock);
+	mutex_lock(&buffer->client->lock);
+	buffer->client->resource_count--;
+	buffer->client->manager->buffer_count--;
+	mutex_unlock(&buffer->client->lock);
+	mutex_unlock(&buffer->client->manager->lock);
+
+	client_put(buffer->client);
 
 	kfree(buffer);
 }
@@ -409,8 +430,6 @@ int resource_clear(struct registered_client *client, u64 handler)
 	}
 
 	xa_erase(&client->handlers, id);
-	client->resource_count--;
-	manager->buffer_count--;
 
 	mutex_unlock(&client->lock);
 	mutex_unlock(&manager->lock);
