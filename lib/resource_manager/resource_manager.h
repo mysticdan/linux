@@ -49,17 +49,17 @@ int resource_manager_get(struct resource_manager *manager);
 void resource_manager_release(struct kref *ref);
 int resource_manager_put(struct resource_manager *manager);
 int resource_manager_clear(struct resource_manager *manager);
-int client_register(struct resource_manager *manager, struct registered_client *client);
+int client_register(struct resource_manager *manager, struct registered_client **out_client);
 int client_get(struct registered_client *client);
 void client_release(struct kref *ref);
 int client_put(struct registered_client *client);
 int client_clear(struct registered_client *client);
-int resource_alloc(struct registered_client *client, const char *data, u64 *out_handler);
+int resource_alloc(struct registered_client *client, const char *data, u64 **out_handler);
 int resource_get(struct registered_client *client, u64 handler, struct resource_object_buffer **out_buffer);
 int object_buffer_get(struct resource_object_buffer *buffer);
-int resource_clear(struct registered_client *client, u64 handler);
 void object_buffer_release(struct kref *ref);
 int object_buffer_put(struct resource_object_buffer *buffer);
+int resource_clear(struct registered_client *client, u64 handler);
 
 
 #endif
