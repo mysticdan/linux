@@ -76,19 +76,26 @@ static void resource_manager_teardown(struct resource_manager *manager)
 
 	manager->active = false;
 
-	DEFINE_XARRAY(temporary_xa);
-
-	xa_for_each(&manager->clients, id, client) {
-		xa_store(&temporary_xa, client->client_id, client);
-		xa_erase(&manager->clients, client->client_id);
-	}
-
 	mutex_unlock(&manager->lock);
 
-	xa_for_each(&temporary_xa, id, client) {
-		xa_erase(&temporary_xa, client->client_id);
+	while (true) {
+		u32 id;
+		
+		mutex_lock(&manager->lock);
+		
+		struct registered_client *client = xa_find(&manager->clients, &id, UINT_MAX, XA_FIND_EMPTY);
+		if (!client) {
+			mutex_unlock(&manager->lock);
+			break;
+		}
+
+		xa_erase(&manager->clients, id);
+
+		mutex_unlock(&manager->lock);
+
 		client_teardown(client);
 	}
+
 }
 
 int resource_manager_clear(struct resource_manager *manager)
@@ -218,19 +225,24 @@ static void client_teardown(struct registered_client *client)
 
 	xa_erase(&manager->clients, client->client_id);
 
-	DEFINE_XARRAY(temporary_xa);
-
-	xa_for_each(&client->handlers, id, buffer) {
-		buffer->active = false;
-		xa_store(&temporary_xa, id, buffer);
-		xa_erase(&client->handlers, id);
-	}
-
 	mutex_unlock(&client->lock);
 	mutex_unlock(&manager->lock);
 
-	xa_for_each(&temporary_xa, id, buffer) {
-		xa_erase(&temporary_xa, id);
+	while (true) {
+		u32 id;
+
+		mutex_lock(&client->lock);
+
+		struct resource_object_buffer *buffer = xa_find(&client->handlers, &id, UINT_MAX, XA_FIND_EMPTY);
+		if (!buffer) {
+			mutex_unlock(&client->lock);
+			break;
+		}
+
+		xa_erase(&client->handlers, id);
+
+		mutex_unlock(&client->lock);
+
 		object_buffer_put(buffer);
 	}
 
