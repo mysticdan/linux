@@ -60,7 +60,7 @@ int resource_manager_put(struct resource_manager *manager)
 	return 0;
 }
 
-static void manager_teardown(struct resource_manager *manager)
+static void resource_manager_teardown(struct resource_manager *manager)
 {
 	if (!manager) {
 		pr_err("resource_manager is NULL\n");
@@ -79,8 +79,8 @@ static void manager_teardown(struct resource_manager *manager)
 	DEFINE_XARRAY(temporary_xa);
 
 	xa_for_each(&manager->clients, id, client) {
-		xa_erase(&manager->clients, client->client_id);
 		xa_store(&temporary_xa, client->client_id, client);
+		xa_erase(&manager->clients, client->client_id);
 	}
 
 	mutex_unlock(&manager->lock);
@@ -89,8 +89,6 @@ static void manager_teardown(struct resource_manager *manager)
 		xa_erase(&temporary_xa, client->client_id);
 		client_teardown(client);
 	}
-
-	resource_manager_put(manager);
 }
 
 int resource_manager_clear(struct resource_manager *manager)
@@ -218,12 +216,14 @@ static void client_teardown(struct registered_client *client)
 
 	client->active = false;
 
+	xa_erase(&manager->clients, client->client_id);
+
 	DEFINE_XARRAY(temporary_xa);
 
 	xa_for_each(&client->handlers, id, buffer) {
-		xa_erase(&client->handlers, id);
 		buffer->active = false;
 		xa_store(&temporary_xa, id, buffer);
+		xa_erase(&client->handlers, id);
 	}
 
 	mutex_unlock(&client->lock);
