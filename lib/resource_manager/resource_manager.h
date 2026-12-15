@@ -39,6 +39,7 @@ struct registered_client {
 struct resource_object_buffer {
 	u32 generation;
 	char data[RESOURCE_MANAGER_MAX_SIZE];
+	bool active;
 
 	struct registered_client *client;
 
