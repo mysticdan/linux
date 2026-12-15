@@ -55,11 +55,43 @@ int resource_manager_put(struct resource_manager *manager)
 
 	kref_put(&manager->refcount, resource_manager_release);
 
-	manager = NULL;
+	// manager = NULL;
 
 	return 0;
 }
 
+static void manager_teardown(struct resource_manager *manager)
+{
+	if (!manager) {
+		pr_err("resource_manager is NULL\n");
+		return;
+	}
+
+	mutex_lock(&manager->lock);
+
+	if (!manager->active) {
+		mutex_unlock(&manager->lock);
+		return;
+	}
+
+	manager->active = false;
+
+	DEFINE_XARRAY(temporary_xa);
+
+	xa_for_each(&manager->clients, id, client) {
+		xa_erase(&manager->clients, client->client_id);
+		xa_store(&temporary_xa, client->client_id, client);
+	}
+
+	mutex_unlock(&manager->lock);
+
+	xa_for_each(&temporary_xa, id, client) {
+		xa_erase(&temporary_xa, client->client_id);
+		client_teardown(client);
+	}
+
+	resource_manager_put(manager);
+}
 
 int resource_manager_clear(struct resource_manager *manager)
 {
@@ -68,17 +100,7 @@ int resource_manager_clear(struct resource_manager *manager)
 		return -EINVAL;
 	}
 
-	mutex_lock(&manager->lock);
-	manager->active = false;
-	mutex_unlock(&manager->lock);
-
-	xa_for_each(&manager->clients, id, client) {
-		mutex_lock(&manager->lock);
-		xa_erase(&manager->clients, client->client_id);
-		mutex_unlock(&manager->lock);
-		client_clear(client);
-	}
-
+	resource_manager_teardown(manager);
 	resource_manager_put(manager);
 
 	return 0;
@@ -171,9 +193,48 @@ int client_put(struct registered_client *client)
 
 	kref_put(&client->refcount, client_release);
 
-	client = NULL;
+	// client = NULL;
 	
 	return 0;
+}
+
+static void client_teardown(struct registered_client *client)
+{
+	if (!client || !client->manager) {
+		pr_err("client or manageris NULL\n");
+		return;
+	}
+
+	struct resource_manager *manager = client->manager;
+
+	mutex_lock(&manager->lock);
+	mutex_lock(&client->lock);
+
+	if (!client->active) {
+		mutex_unlock(&client->lock);
+		mutex_unlock(&manager->lock);
+		return;
+	}
+
+	client->active = false;
+
+	DEFINE_XARRAY(temporary_xa);
+
+	xa_for_each(&client->handlers, id, buffer) {
+		xa_erase(&client->handlers, id);
+		buffer->active = false;
+		xa_store(&temporary_xa, id, buffer);
+	}
+
+	mutex_unlock(&client->lock);
+	mutex_unlock(&manager->lock);
+
+	xa_for_each(&temporary_xa, id, buffer) {
+		xa_erase(&temporary_xa, id);
+		object_buffer_put(buffer);
+	}
+
+	client_put(client);
 }
 
 int client_clear(struct registered_client *client)
@@ -183,24 +244,7 @@ int client_clear(struct registered_client *client)
 		return -EINVAL;
 	}
 
-	struct resource_manager *manager = client->manager;
-	
-	mutex_lock(&manager->lock);
-	mutex_lock(&client->lock);
-	
-	xa_erase(&manager->clients, client->client_id);
-	client->active = false;
-	
-	mutex_unlock(&client->lock);
-	mutex_unlock(&manager->lock);
-
-	xa_for_each(&client->handlers, id, buffer) {
-		mutex_lock(&client->lock);
-		xa_erase(&client->handlers, id);
-		mutex_unlock(&client->lock);
-		object_buffer_put(buffer);
-	}
-
+	client_teardown(client);
 	client_put(client);
 
 	return 0;
@@ -233,6 +277,7 @@ int resource_alloc(struct registered_client *client, const char *data, u64 **out
 
 	strscpy(buffer->data, data, RESOURCE_OBJECT_BUFFER_MAX_SIZE);
 	buffer->client = client;
+	buffer->active = true;
 	kref_init(&buffer->refcount);
 
 	u64 *handler = kzalloc_obj(u64, GFP_KERNEL);
@@ -289,10 +334,10 @@ int resource_alloc(struct registered_client *client, const char *data, u64 **out
 
 	client_get(client);
 
+	*handler = ((u64)buffer->generation << 32) | id;
+
 	mutex_unlock(&client->lock);
 	mutex_unlock(&manager->lock);
-
-	*handler = ((u64)buffer->generation << 32) | id;
 
 	*out_handler = handler;
 
@@ -327,18 +372,11 @@ int resource_get(struct registered_client *client, u64 handler, struct resource_
 	}
 
 	buffer = xa_load(&client->handlers, id);
-	if (!buffer) {
+	if (!buffer || buffer->generation != generation) {
 		mutex_unlock(&client->lock);
 		pr_err("Resource object buffer not found for get\n");
 		*out_buffer = NULL;
 		return -ENOENT;
-	}
-
-	if (buffer->generation != generation) {
-		mutex_unlock(&client->lock);
-		pr_err("Resouce object buffer not found for get\n");
-		*out_buffer = NULL;
-		return -EINVAL;
 	}
 
 	object_buffer_get(buffer);
@@ -387,7 +425,7 @@ int object_buffer_put(struct resource_object_buffer *buffer)
 
 	kref_put(&buffer->refcount, object_buffer_release);
 
-	buffer = NULL;
+	// buffer = NULL;
 
 	return 0;
 }
@@ -408,20 +446,14 @@ int resource_clear(struct registered_client *client, u64 handler)
 	mutex_lock(&client->lock);
 
 	struct resource_object_buffer *buffer = xa_load(&client->handlers, id);
-	if (!buffer) {
+	if (!buffer || buffer->generation != generation || !buffer->active) {
 		mutex_unlock(&client->lock);
 		mutex_unlock(&manager->lock);
 		pr_err("Resource object buffer not found for clear\n");
 		return -ENOENT;
 	}
 
-	if (buffer->generation != generation) {
-		mutex_unlock(&client->lock);
-		mutex_unlock(&manager->lock);
-		pr_err("Resource object buffer not found for clear\n");
-		return -EINVAL;
-	}
-
+	buffer->active = false;
 	xa_erase(&client->handlers, id);
 
 	mutex_unlock(&client->lock);
