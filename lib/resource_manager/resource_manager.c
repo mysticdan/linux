@@ -79,11 +79,11 @@ static void resource_manager_teardown(struct resource_manager *manager)
 	mutex_unlock(&manager->lock);
 
 	while (true) {
-		u32 id;
+		unsigned long id = 0;
 		
 		mutex_lock(&manager->lock);
 		
-		struct registered_client *client = xa_find(&manager->clients, &id, UINT_MAX, XA_FIND_EMPTY);
+		struct registered_client *client = xa_find(&manager->clients, &id, UINT_MAX, XA_PRESENT);
 		if (!client) {
 			mutex_unlock(&manager->lock);
 			break;
@@ -223,17 +223,20 @@ static void client_teardown(struct registered_client *client)
 
 	client->active = false;
 
-	xa_erase(&manager->clients, client->client_id);
+	struct registered_client *found = xa_load(&manager->clients, client->client_id);
+	if (found == client) {
+		xa_erase(&manager->clients, client->client_id);
+	}
 
 	mutex_unlock(&client->lock);
 	mutex_unlock(&manager->lock);
 
 	while (true) {
-		u32 id;
+		unsigned long id = 0;
 
 		mutex_lock(&client->lock);
 
-		struct resource_object_buffer *buffer = xa_find(&client->handlers, &id, UINT_MAX, XA_FIND_EMPTY);
+		struct resource_object_buffer *buffer = xa_find(&client->handlers, &id, UINT_MAX, XA_PRESENT);
 		if (!buffer) {
 			mutex_unlock(&client->lock);
 			break;
@@ -255,7 +258,7 @@ int client_clear(struct registered_client *client)
 		pr_err("client or manager is NULL\n");
 		return -EINVAL;
 	}
-
+	
 	client_teardown(client);
 	client_put(client);
 
