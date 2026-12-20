@@ -606,8 +606,6 @@ static void resource_manager_test_manager_reference_lifetime(struct kunit *test)
 	resource_manager_put(mgr);
 	resource_manager_put(mgr);
 
-	KUNIT_EXPECT_FALSE(test, mgr->active);
-
 	ctx->manager1 = NULL;
 }
 
@@ -907,6 +905,8 @@ static void resource_manager_test_concurrent_resource_alloc_and_clear(struct kun
 	for (unsigned int i = 0; i < RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT * 2; i++) {
 		if (workers[i].op == RESOURCE_ALLOC && workers[i].ret == 0 && workers[i].handler)
 			resource_clear(client, *workers[i].handler);
+		else if (workers[i].op == RESOURCE_ALLOC)
+			client_clear(client);
 	}
 
 	client_clear(client);

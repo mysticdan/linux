@@ -8,7 +8,6 @@
 #include <linux/string.h>
 #include <linux/container_of.h>
 
-/
 int resource_manager_init(struct resource_manager **out_manager)
 {
 	if (!out_manager) {
