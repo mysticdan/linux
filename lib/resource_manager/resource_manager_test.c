@@ -14,30 +14,16 @@ struct resource_manager_test_context {
 
 static int resource_manager_test_init(struct kunit *test)
 {
-	struct resource_manager *manager1= kzalloc_obj(struct resource_manager, GFP_KERNEL);
-	if (!manager1) {
-		pr_err("Failed to allocate memory for manager1\n");
-		return -ENOMEM;
-	}
-
-	struct resource_manager *manager2 = kzalloc_obj(struct resource_manager, GFP_KERNEL);
-	if (!manager2) {
-		pr_err("Failed to allocate memory for manager2\n");
-		kfree(manager1);
-		return -ENOMEM;
-	}
+	struct resource_manager *manager1, *manager2;
 
 	int ret = resource_manager_init(&manager1);
 	if (ret) {
-		kfree(manager1);
-		kfree(manager2);
 		return ret;
 	}
 
 	ret = resource_manager_init(&manager2);
 	if (ret) {
 		resource_manager_clear(manager1);
-		kfree(manager2);
 		return ret;
 	}
 

@@ -8,6 +8,7 @@
 #include <linux/string.h>
 #include <linux/container_of.h>
 
+/
 int resource_manager_init(struct resource_manager **out_manager)
 {
 	if (!out_manager) {
@@ -299,6 +300,7 @@ int resource_alloc(struct registered_client *client, const char *data, u64 **out
 
 	if (!buffer) {
 		pr_err("Failed to allocate memory for resource_object_buffer\n");
+		*out_handler = NULL;
 		return -ENOMEM;
 	}
 
