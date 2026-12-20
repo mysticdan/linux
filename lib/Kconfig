@@ -588,9 +588,6 @@ config LWQ_TEST
 	help
 	  Run boot-time test of light-weight queuing.
 
-source "lib/object_registry/Kconfig"
-source "lib/resource_manager/Kconfig"
-
 endmenu
 
 config GENERIC_IOREMAP
