@@ -1,43 +1,59 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include <kunit/resource.h>
 #include <kunit/test.h>
 #include <linux/completion.h>
 #include <linux/kthread.h>
-#include <linux/string.h>
+#include <linux/delay.h>
 
 #include "resource_manager.h"
 
 struct resource_manager_test_context {
-	struct resource_manager manager;
-	struct resource_manager other;
+	struct resource_manager *manager1;
+	struct resource_manager *manager2;
 };
 
 static int resource_manager_test_init(struct kunit *test)
 {
-	struct resource_manager_test_context *ctx;
-	int ret;
-
-	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
-	if (!ctx)
+	struct resource_manager *manager1= kzalloc_obj(struct resource_manager, GFP_KERNEL);
+	if (!manager1) {
+		pr_err("Failed to allocate memory for manager1\n");
 		return -ENOMEM;
+	}
 
-	ret = resource_manager_init(&ctx->manager);
-	if (ret)
+	struct resource_manager *manager2 = kzalloc_obj(struct resource_manager, GFP_KERNEL);
+	if (!manager2) {
+		pr_err("Failed to allocate memory for manager2\n");
+		kfree(manager1);
+		return -ENOMEM;
+	}
+
+	int ret = resource_manager_init(&manager1);
+	if (ret) {
+		kfree(manager1);
+		kfree(manager2);
 		return ret;
+	}
+
+	ret = resource_manager_init(&manager2);
+	if (ret) {
+		resource_manager_clear(manager1);
+		kfree(manager2);
+		return ret;
+	}
+
+	struct resource_manager_test_context *ctx = kzalloc_obj(struct resource_manager_test_context, sizeof(*ctx), GFP_KERNEL);
+	if (!ctx) {
+		resource_manager_clear(manager1);
+		resource_manager_clear(manager2);
+		return -ENOMEM;
+	}
+
+	ctx->manager1 = manager1;
+	ctx->manager2 = manager2;
 
 	test->priv = ctx;
-	return resource_manager_init(&ctx->other);
-}
 
-static void resource_manager_test_cleanup(struct resource_manager *manager)
-{
-	struct registered_client *client;
-	unsigned long id;
-
-	xa_for_each(&manager->clients, id, client)
-		unregister_client(client);
-	xa_destroy(&manager->clients);
+	return 0;
 }
 
 static void resource_manager_test_exit(struct kunit *test)
@@ -45,617 +61,926 @@ static void resource_manager_test_exit(struct kunit *test)
 	struct resource_manager_test_context *ctx = test->priv;
 
 	if (ctx) {
-		resource_manager_test_cleanup(&ctx->manager);
-		resource_manager_test_cleanup(&ctx->other);
+		if (ctx->manager1)
+			resource_manager_clear(ctx->manager1);
+
+		if (ctx->manager2)
+			resource_manager_clear(ctx->manager2);
+		
+		kfree(ctx);
 	}
-}
-
-static struct resource_manager *test_manager(struct kunit *test)
-{
-	struct resource_manager_test_context *ctx = test->priv;
-
-	return &ctx->manager;
-}
-
-static struct registered_client *test_register_client(struct kunit *test, struct resource_manager *manager)
-{
-	struct registered_client *client;
-
-	client = kunit_kzalloc(test, sizeof(*client), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, client);
-	KUNIT_ASSERT_EQ(test, register_client(manager, client), 0);
-
-	return client;
-}
-
-static void test_put_buffer(void *data)
-{
-	object_buffer_put(data);
-}
-
-static struct resource_object_buffer *
-test_get_buffer(struct kunit *test, struct registered_client *client, u64 handler)
-{
-	struct resource_object_buffer *buffer = NULL;
-
-	KUNIT_ASSERT_EQ(test, resource_get(client, handler, &buffer), 0);
-	KUNIT_ASSERT_NOT_NULL(test, buffer);
-	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, test_put_buffer, buffer), 0);
-
-	return buffer;
 }
 
 static void resource_manager_test_register(struct kunit *test)
 {
-	struct resource_manager *manager = test_manager(test);
-	struct registered_client *clients[5];
-	u32 id;
+	struct resource_manager_test_context *ctx = test->priv;
+	struct resource_manager *mgr = ctx->manager1;
 
-	KUNIT_EXPECT_TRUE(test, xa_empty(&manager->clients));
-	KUNIT_EXPECT_EQ(test, manager->client_count, 0U);
-	KUNIT_EXPECT_EQ(test, manager->buffer_count, 0U);
+	KUNIT_ASSERT_NOT_NULL(test, mgr);
+	KUNIT_ASSERT_TRUE(test, mgr->active);
+	KUNIT_ASSERT_EQ(test, mgr->buffer_count, 0U);
 
-	for (unsigned int i = 0; i < ARRAY_SIZE(clients); i++) {
-		struct registered_client *client = test_register_client(test, manager);
-
-		clients[i] = client;
-		KUNIT_EXPECT_PTR_EQ(test, xa_load(&manager->clients, client->client_id), client);
-		KUNIT_EXPECT_PTR_EQ(test, client->manager, manager);
-		KUNIT_EXPECT_TRUE(test, xa_empty(&client->handlers));
+	for (int i = 0; i < 10; i++) {
+		struct registered_client *client;
+		int ret = client_register(mgr, &client);
+		KUNIT_EXPECT_EQ(test, ret, 0);
+		KUNIT_EXPECT_NOT_NULL(test, client);
 		KUNIT_EXPECT_EQ(test, client->resource_count, 0U);
 		KUNIT_EXPECT_EQ(test, client->generation_counter, 0U);
-		for (unsigned int j = 0; j < i; j++)
-			KUNIT_EXPECT_NE(test, client->client_id, clients[j]->client_id);
+		KUNIT_EXPECT_TRUE(test, client->active);
+		KUNIT_EXPECT_PTR_EQ(test, xa_load(&mgr->clients, client->client_id), client);
+		u32 id = client->client_id;
+
+		client_clear(client);
+		KUNIT_EXPECT_NULL(test, xa_load(&mgr->clients, id));
 	}
-
-	KUNIT_EXPECT_EQ(test, manager->client_count, ARRAY_SIZE(clients));
-
-	id = clients[2]->client_id;
-	KUNIT_ASSERT_EQ(test, unregister_client(clients[2]), 0);
-	KUNIT_EXPECT_NULL(test, xa_load(&manager->clients, id));
-	KUNIT_EXPECT_NULL(test, clients[2]->manager);
-	KUNIT_EXPECT_EQ(test, unregister_client(clients[2]), -ENOENT);
-
-	KUNIT_ASSERT_EQ(test, register_client(manager, clients[2]), 0);
-	KUNIT_EXPECT_EQ(test, clients[2]->client_id, id);
-	KUNIT_EXPECT_EQ(test, manager->client_count, ARRAY_SIZE(clients));
-
-	for (unsigned int i = 0; i < ARRAY_SIZE(clients); i++)
-		KUNIT_EXPECT_EQ(test, unregister_client(clients[i]), 0);
-
-	KUNIT_EXPECT_TRUE(test, xa_empty(&manager->clients));
-	KUNIT_EXPECT_EQ(test, manager->client_count, 0U);
 }
 
 static void resource_manager_test_alloc_and_get(struct kunit *test)
 {
-	struct resource_manager *manager = test_manager(test);
-	struct registered_client *client = test_register_client(test, manager);
-	u64 handlers[RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT];
-	char data[20];
-	unsigned int seen = 0;
-	struct resource_object_buffer *buffer;
-	unsigned long id;
+	struct resource_manager_test_context *ctx = test->priv;
+	struct resource_manager *mgr = ctx->manager1;
+	KUNIT_ASSERT_NOT_NULL(test, mgr);
+	KUNIT_ASSERT_TRUE(test, mgr->active);
+	KUNIT_ASSERT_EQ(test, mgr->buffer_count, 0U);
 
-	for (unsigned int i = 0; i < ARRAY_SIZE(handlers); i++) {
-		snprintf(data, sizeof(data), "buffer %u", i);
-		KUNIT_ASSERT_EQ(test, resource_alloc(client, data, &handlers[i]), 0);
-	}
-	strscpy(data, "changed");
+	struct client_handler_pair {
+		struct registered_client *client;
+		u64 *handler;
+	};
 
-	KUNIT_EXPECT_EQ(test, manager->buffer_count, ARRAY_SIZE(handlers));
-	KUNIT_EXPECT_EQ(test, client->resource_count, ARRAY_SIZE(handlers));
+	struct client_handler_pair clients[10] = {};
 
-	for (unsigned int i = 0; i < ARRAY_SIZE(handlers); i++) {
-		char expected[20];
+	for (int i = 0; i < 10; i++) {
+		int ret = client_register(mgr, &clients[i].client);
+		KUNIT_EXPECT_EQ(test, ret, 0);
+		KUNIT_EXPECT_NOT_NULL(test, clients[i].client);
 
-		buffer = test_get_buffer(test, client, handlers[i]);
-		snprintf(expected, sizeof(expected), "buffer %u", i);
-		KUNIT_EXPECT_STREQ(test, buffer->data, expected);
-		KUNIT_EXPECT_EQ(test, buffer->generation, upper_32_bits(handlers[i]));
-		KUNIT_EXPECT_EQ(test, kref_read(&buffer->refcount), 2U);
-		kunit_release_action(test, test_put_buffer, buffer);
-		KUNIT_EXPECT_EQ(test, kref_read(&buffer->refcount), 1U);
+		ret = resource_alloc(clients[i].client, "test_data", &clients[i].handler);
+		KUNIT_EXPECT_EQ(test, ret, 0);
+		KUNIT_EXPECT_NOT_NULL(test, clients[i].handler);
 	}
 
-	xa_for_each(&client->handlers, id, buffer)
-		seen++;
-	KUNIT_EXPECT_EQ(test, seen, ARRAY_SIZE(handlers));
+	for (int i = 0; i < 10; i++) {
+		struct resource_object_buffer *buffer;
+		int ret = resource_get(clients[i].client, *clients[i].handler, &buffer);
+		KUNIT_EXPECT_EQ(test, ret, 0);
+		KUNIT_EXPECT_NOT_NULL(test, buffer);
+		KUNIT_EXPECT_STREQ(test, buffer->data, "test_data");
+
+		object_buffer_put(buffer);
+		client_clear(clients[i].client);
+	}
 }
 
 static void resource_manager_test_data_sizes(struct kunit *test)
 {
-	struct registered_client *client = test_register_client(test, test_manager(test));
-	char data[RESOURCE_OBJECT_BUFFER_MAX_SIZE + 1];
-	char expected[RESOURCE_OBJECT_BUFFER_MAX_SIZE];
-	size_t lengths[] = { 0, sizeof(expected) - 1, sizeof(expected) };
+	struct resource_manager_test_context *ctx = test->priv;
+	struct resource_manager *mgr = ctx->manager1;
+	KUNIT_ASSERT_NOT_NULL(test, mgr);
+	KUNIT_ASSERT_TRUE(test, mgr->active);
+	KUNIT_ASSERT_EQ(test, mgr->buffer_count, 0U);
 
-	for (unsigned int i = 0; i < ARRAY_SIZE(lengths); i++) {
+	struct registered_client *client;
+	int ret = client_register(mgr, &client);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_NOT_NULL(test, client);
+
+	for (size_t size = 1; size < RESOURCE_OBJECT_BUFFER_MAX_SIZE; size++) {
+		char *data = kmalloc(size, GFP_KERNEL);
+		if (!data) {
+			pr_err("Failed to allocate memory for data of size %zu\n", size);
+			client_clear(client);
+			return;
+		}
+		KUNIT_EXPECT_NOT_NULL(test, data);
+		memset(data, 'A', size - 1);
+		data[size - 1] = '\0';
+
+		u64 *handler;
+		ret = resource_alloc(client, data, &handler);
+		KUNIT_EXPECT_EQ(test, ret, 0);
+		KUNIT_EXPECT_NOT_NULL(test, handler);
+
 		struct resource_object_buffer *buffer;
-		size_t len = lengths[i];
-		u64 handler;
+		ret = resource_get(client, *handler, &buffer);
+		KUNIT_EXPECT_EQ(test, ret, 0);
+		KUNIT_EXPECT_NOT_NULL(test, buffer);
+		KUNIT_EXPECT_STREQ(test, buffer->data, data);
 
-		memset(data, 'a', len);
-		data[len] = '\0';
-		KUNIT_ASSERT_EQ(test, resource_alloc(client, data, &handler), 0);
-		buffer = test_get_buffer(test, client, handler);
-		len = min(len, sizeof(expected) - 1);
-		memset(expected, 'a', len);
-		expected[len] = '\0';
-		KUNIT_EXPECT_MEMEQ(test, buffer->data, expected, len + 1);
+		kfree(data);
+		object_buffer_put(buffer);
+		resource_clear(client, *handler);
 	}
+
+	char *oversized_data = kmalloc(RESOURCE_OBJECT_BUFFER_MAX_SIZE + 1, GFP_KERNEL);
+	if (!oversized_data) {
+		pr_err("Failed to allocate memory for oversized data\n");
+		client_clear(client);
+		return;
+	}
+	memset(oversized_data, 'B', RESOURCE_OBJECT_BUFFER_MAX_SIZE);
+	oversized_data[RESOURCE_OBJECT_BUFFER_MAX_SIZE] = '\0';
+	u64 *handler;
+	ret = resource_alloc(client, oversized_data, &handler);
+	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
+	kfree(oversized_data);
+
+	client_clear(client);
 }
 
 static void resource_manager_test_release(struct kunit *test)
 {
-	struct resource_manager *manager = test_manager(test);
-	struct registered_client *client = test_register_client(test, manager);
-	u64 handlers[7];
+	struct resource_manager_test_context *ctx = test->priv;
+	struct resource_manager *mgr = ctx->manager1;
+	KUNIT_ASSERT_NOT_NULL(test, mgr);
+	KUNIT_ASSERT_TRUE(test, mgr->active);
+	KUNIT_ASSERT_EQ(test, mgr->buffer_count, 0U);
 
-	for (unsigned int i = 0; i < ARRAY_SIZE(handlers); i++)
-		KUNIT_ASSERT_EQ(test, resource_alloc(client, "data", &handlers[i]), 0);
+	struct client_handler_pair {
+		struct registered_client *client;
+		u64 *handler;
+	};
 
-	for (unsigned int i = 0; i < ARRAY_SIZE(handlers); i += 3)
-		KUNIT_EXPECT_EQ(test, resource_release(client, handlers[i]), 0);
-
-	KUNIT_EXPECT_EQ(test, manager->buffer_count, 4U);
-	KUNIT_EXPECT_EQ(test, client->resource_count, 4U);
-
-	for (unsigned int i = 0; i < ARRAY_SIZE(handlers); i++) {
-		if (i % 3) {
-			struct resource_object_buffer *buffer;
-
-			buffer = test_get_buffer(test, client, handlers[i]);
-			KUNIT_EXPECT_STREQ(test, buffer->data, "data");
-			KUNIT_EXPECT_EQ(test, resource_release(client, handlers[i]), 0);
-		} else {
-			struct resource_object_buffer *buffer = NULL;
-
-			KUNIT_EXPECT_EQ(test, resource_get(client, handlers[i], &buffer), -ENOENT);
-			KUNIT_EXPECT_NULL(test, buffer);
-			KUNIT_EXPECT_EQ(test, resource_release(client, handlers[i]), -ENOENT);
-		}
+	struct client_handler_pair clients[5] = {};
+	
+	for (int i = 0; i < 5; i++) {
+		int ret = client_register(mgr, &clients[i].client);
+		KUNIT_EXPECT_EQ(test, ret, 0);
+		KUNIT_EXPECT_NOT_NULL(test, clients[i].client);
 	}
 
-	KUNIT_EXPECT_TRUE(test, xa_empty(&client->handlers));
-	KUNIT_EXPECT_EQ(test, manager->buffer_count, 0U);
-	KUNIT_EXPECT_EQ(test, client->resource_count, 0U);
+	for (int i = 0; i < 5; i++) {
+		int ret = resource_alloc(clients[i].client, "release_test", &clients[i].handler);
+		KUNIT_EXPECT_EQ(test, ret, 0);
+		KUNIT_EXPECT_NOT_NULL(test, clients[i].handler);
+	}
+
+	for (int i = 0; i < 5; i++) {
+		struct resource_object_buffer *buffer;
+		int ret = resource_get(clients[i].client, *clients[i].handler, &buffer);
+		KUNIT_EXPECT_EQ(test, ret, 0);
+		KUNIT_EXPECT_NOT_NULL(test, buffer);
+		KUNIT_EXPECT_STREQ(test, buffer->data, "release_test");
+		object_buffer_put(buffer);
+	}
+
+	for (int i = 0; i < 5; i++) {
+		int ret = resource_clear(clients[i].client, *clients[i].handler);
+		KUNIT_EXPECT_EQ(test, ret, 0);
+	}
+
+	for (int i = 0; i < 5; i++) {
+		struct resource_object_buffer *buffer;
+		int ret = resource_get(clients[i].client, *clients[i].handler, &buffer);
+		KUNIT_EXPECT_EQ(test, ret, -ENOENT);
+		KUNIT_EXPECT_NULL(test, buffer);
+		
+		KUNIT_EXPECT_EQ(test, clients[i].client->resource_count, 0U);
+		KUNIT_EXPECT_TRUE(test, xa_empty(&clients[i].client->handlers));
+		client_clear(clients[i].client);
+	}
+
+	int ret = resource_manager_clear(mgr);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+
+	ctx->manager1 = NULL;
 }
 
 static void resource_manager_test_invalid_inputs(struct kunit *test)
 {
-	struct resource_manager *manager = test_manager(test);
-	struct registered_client *client = test_register_client(test, manager);
+	struct registered_client no_manager = {};
 	struct resource_object_buffer sentinel;
-	struct resource_object_buffer *out = &sentinel;
-	u64 handler = U64_MAX;
+	struct resource_object_buffer *out_buffer;
+	struct registered_client *client, *out_client = &no_manager;
+	struct resource_manager *mgr;
+	char oversized[RESOURCE_OBJECT_BUFFER_MAX_SIZE + 1];
+	u64 dummy_handler = 0;
+	u64 *out_handler;
+	int ret;
 
-	KUNIT_EXPECT_EQ(test, resource_manager_init(NULL), -EINVAL);
-	KUNIT_EXPECT_EQ(test, register_client(NULL, client), -EINVAL);
-	KUNIT_EXPECT_EQ(test, register_client(manager, NULL), -EINVAL);
-	KUNIT_EXPECT_EQ(test, unregister_client(NULL), -EINVAL);
-	KUNIT_EXPECT_EQ(test, resource_alloc(NULL, "data", &handler), -EINVAL);
-	KUNIT_EXPECT_EQ(test, resource_alloc(client, NULL, &handler), -EINVAL);
+	KUNIT_ASSERT_EQ(test, resource_manager_init(NULL), -EINVAL);
+	KUNIT_ASSERT_EQ(test, resource_manager_get(NULL), -EINVAL);
+	KUNIT_ASSERT_EQ(test, resource_manager_put(NULL), -EINVAL);
+	KUNIT_ASSERT_EQ(test, resource_manager_clear(NULL), -EINVAL);
+	KUNIT_ASSERT_EQ(test, client_register(NULL, &out_client), -EINVAL);
+	KUNIT_ASSERT_NULL(test, out_client);
+	KUNIT_ASSERT_EQ(test, client_get(NULL), -EINVAL);
+	KUNIT_ASSERT_EQ(test, client_put(NULL), -EINVAL);
+	KUNIT_ASSERT_EQ(test, client_clear(NULL), -EINVAL);
+	KUNIT_ASSERT_EQ(test, client_clear(&no_manager), -EINVAL);
+	KUNIT_ASSERT_EQ(test, object_buffer_get(NULL), -EINVAL);
+	KUNIT_ASSERT_EQ(test, object_buffer_put(NULL), -EINVAL);
+
+	KUNIT_ASSERT_EQ(test, resource_manager_init(&mgr), 0);
+	KUNIT_EXPECT_EQ(test, client_register(mgr, NULL), -EINVAL);
+	ret = client_register(mgr, &client);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	if (ret)
+		goto clear_manager;
+
 	KUNIT_EXPECT_EQ(test, resource_alloc(client, "data", NULL), -EINVAL);
-	KUNIT_EXPECT_EQ(test, resource_get(NULL, 0, &out), -EINVAL);
-	KUNIT_EXPECT_EQ(test, resource_get(client, 0, NULL), -EINVAL);
-	KUNIT_EXPECT_EQ(test, resource_release(NULL, 0), -EINVAL);
-	KUNIT_EXPECT_EQ(test, object_buffer_put(NULL), -EINVAL);
+	out_handler = &dummy_handler;
+	KUNIT_EXPECT_EQ(test, resource_alloc(NULL, "data", &out_handler), -EINVAL);
+	KUNIT_EXPECT_NULL(test, out_handler);
+	out_handler = &dummy_handler;
+	KUNIT_EXPECT_EQ(test, resource_alloc(&no_manager, "data", &out_handler), -EINVAL);
+	KUNIT_EXPECT_NULL(test, out_handler);
+	out_handler = &dummy_handler;
+	KUNIT_EXPECT_EQ(test, resource_alloc(client, NULL, &out_handler), -EINVAL);
+	KUNIT_EXPECT_NULL(test, out_handler);
 
-	KUNIT_EXPECT_EQ(test, resource_get(client, 0, &out), -ENOENT);
-	KUNIT_EXPECT_EQ(test, resource_release(client, 0), -ENOENT);
-	KUNIT_EXPECT_EQ(test, handler, U64_MAX);
-	KUNIT_EXPECT_PTR_EQ(test, out, &sentinel);
-	KUNIT_EXPECT_EQ(test, manager->buffer_count, 0U);
-	KUNIT_EXPECT_EQ(test, manager->client_count, 1U);
+	memset(oversized, 'A', sizeof(oversized) - 1);
+	oversized[sizeof(oversized) - 1] = '\0';
+	out_handler = &dummy_handler;
+	KUNIT_EXPECT_EQ(test, resource_alloc(client, oversized, &out_handler), -EINVAL);
+	KUNIT_EXPECT_NULL(test, out_handler);
+
+	KUNIT_EXPECT_EQ(test, resource_get(client, 0, NULL), -EINVAL);
+	out_buffer = &sentinel;
+	KUNIT_EXPECT_EQ(test, resource_get(NULL, 0, &out_buffer), -EINVAL);
+	KUNIT_EXPECT_NULL(test, out_buffer);
+	out_buffer = &sentinel;
+	KUNIT_EXPECT_EQ(test, resource_get(client, 0, &out_buffer), -ENOENT);
+	KUNIT_EXPECT_NULL(test, out_buffer);
+	KUNIT_EXPECT_EQ(test, resource_clear(NULL, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, resource_clear(&no_manager, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, resource_clear(client, 0), -ENOENT);
+	KUNIT_EXPECT_EQ(test, client->resource_count, 0U);
+	KUNIT_EXPECT_EQ(test, mgr->buffer_count, 0U);
+	KUNIT_EXPECT_EQ(test, client_clear(client), 0);
+
+clear_manager:
+	KUNIT_EXPECT_EQ(test, resource_manager_clear(mgr), 0);
 }
 
 static void resource_manager_test_handle_reuse(struct kunit *test)
 {
-	struct resource_manager *manager = test_manager(test);
-	struct registered_client *client = test_register_client(test, manager);
-	struct resource_object_buffer *old, *new, *out = NULL;
-	u64 old_handler, new_handler;
-
-	KUNIT_ASSERT_EQ(test, resource_alloc(client, "old", &old_handler), 0);
-	old = test_get_buffer(test, client, old_handler);
-	KUNIT_ASSERT_EQ(test, resource_release(client, old_handler), 0);
-	KUNIT_ASSERT_EQ(test, resource_alloc(client, "new", &new_handler), 0);
-
-	KUNIT_EXPECT_EQ(test, lower_32_bits(old_handler), lower_32_bits(new_handler));
-	KUNIT_EXPECT_NE(test, upper_32_bits(old_handler), upper_32_bits(new_handler));
-	KUNIT_EXPECT_EQ(test, resource_get(client, old_handler, &out), -EINVAL);
-	KUNIT_EXPECT_NULL(test, out);
-	KUNIT_EXPECT_EQ(test, resource_release(client, old_handler), -EINVAL);
-	KUNIT_EXPECT_EQ(test, manager->buffer_count, 1U);
-	KUNIT_EXPECT_EQ(test, client->resource_count, 1U);
-
-	new = test_get_buffer(test, client, new_handler);
-	KUNIT_EXPECT_PTR_NE(test, old, new);
-	KUNIT_EXPECT_STREQ(test, old->data, "old");
-	KUNIT_EXPECT_STREQ(test, new->data, "new");
-}
-
-static void resource_manager_test_reference_lifetime(struct kunit *test)
-{
-	struct registered_client *client = test_register_client(test, test_manager(test));
-	struct resource_object_buffer *first, *second, *missing = NULL;
-	u64 handler;
-
-	KUNIT_ASSERT_EQ(test, resource_alloc(client, "retained", &handler), 0);
-	first = test_get_buffer(test, client, handler);
-	second = test_get_buffer(test, client, handler);
-	KUNIT_EXPECT_PTR_EQ(test, first, second);
-	KUNIT_EXPECT_EQ(test, kref_read(&first->refcount), 3U);
-
-	KUNIT_ASSERT_EQ(test, resource_release(client, handler), 0);
-	KUNIT_EXPECT_EQ(test, resource_get(client, handler, &missing), -ENOENT);
-	KUNIT_EXPECT_NULL(test, missing);
-	KUNIT_EXPECT_EQ(test, kref_read(&first->refcount), 2U);
-	kunit_release_action(test, test_put_buffer, first);
-	KUNIT_EXPECT_EQ(test, kref_read(&second->refcount), 1U);
-	KUNIT_EXPECT_STREQ(test, second->data, "retained");
-}
-
-static void resource_manager_test_unregister_with_buffers(struct kunit *test)
-{
-	struct resource_manager *manager = test_manager(test);
-	struct registered_client *client = test_register_client(test, manager);
-	struct registered_client *peer = test_register_client(test, manager);
-	struct resource_object_buffer *held, *missing = NULL;
-	u64 handler, spare, peer_handler;
-
-	KUNIT_ASSERT_EQ(test, resource_alloc(client, "retained", &handler), 0);
-	KUNIT_ASSERT_EQ(test, resource_alloc(client, "discarded", &spare), 0);
-	KUNIT_ASSERT_EQ(test, resource_alloc(peer, "peer", &peer_handler), 0);
-	held = test_get_buffer(test, client, handler);
-
-	KUNIT_ASSERT_EQ(test, unregister_client(client), 0);
-	KUNIT_EXPECT_TRUE(test, xa_empty(&client->handlers));
-	KUNIT_EXPECT_NULL(test, xa_load(&manager->clients, client->client_id));
-	KUNIT_EXPECT_EQ(test, client->resource_count, 0U);
-	KUNIT_EXPECT_EQ(test, manager->buffer_count, 1U);
-	KUNIT_EXPECT_EQ(test, manager->client_count, 1U);
-	KUNIT_EXPECT_EQ(test, resource_get(client, handler, &missing), -ENOENT);
-	KUNIT_EXPECT_NULL(test, missing);
-	KUNIT_EXPECT_EQ(test, kref_read(&held->refcount), 1U);
-	KUNIT_EXPECT_STREQ(test, held->data, "retained");
-	KUNIT_EXPECT_STREQ(test, test_get_buffer(test, peer, peer_handler)->data, "peer");
-}
-
-static void resource_manager_test_isolation(struct kunit *test)
-{
 	struct resource_manager_test_context *ctx = test->priv;
-	struct registered_client *first = test_register_client(test, &ctx->manager);
-	struct registered_client *peer = test_register_client(test, &ctx->manager);
-	struct registered_client *other = test_register_client(test, &ctx->other);
-	struct resource_object_buffer *missing = NULL;
-	u64 first_handler, peer_handler, other_handler;
+	struct resource_manager *mgr = ctx->manager1;
+	KUNIT_ASSERT_NOT_NULL(test, mgr);
+	KUNIT_ASSERT_TRUE(test, mgr->active);
+	KUNIT_ASSERT_EQ(test, mgr->buffer_count, 0U);
 
-	KUNIT_ASSERT_EQ(test, resource_alloc(first, "first", &first_handler), 0);
-	KUNIT_EXPECT_EQ(test, resource_get(peer, first_handler, &missing), -ENOENT);
-	KUNIT_EXPECT_EQ(test, resource_get(other, first_handler, &missing), -ENOENT);
-	KUNIT_EXPECT_NULL(test, missing);
+	struct registered_client *client;
+	int ret = client_register(mgr, &client);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_NOT_NULL(test, client);
 
-	KUNIT_ASSERT_EQ(test, resource_alloc(peer, "peer", &peer_handler), 0);
-	KUNIT_ASSERT_EQ(test, resource_alloc(other, "other", &other_handler), 0);
-	KUNIT_EXPECT_EQ(test, first_handler, peer_handler);
-	KUNIT_EXPECT_EQ(test, first_handler, other_handler);
-	KUNIT_EXPECT_EQ(test, first->client_id, other->client_id);
-	KUNIT_EXPECT_STREQ(test, test_get_buffer(test, first, first_handler)->data, "first");
-	KUNIT_EXPECT_EQ(test, resource_release(first, first_handler), 0);
-	KUNIT_EXPECT_STREQ(test, test_get_buffer(test, peer, peer_handler)->data, "peer");
-	KUNIT_EXPECT_STREQ(test, test_get_buffer(test, other, other_handler)->data, "other");
-	KUNIT_EXPECT_EQ(test, ctx->manager.buffer_count, 1U);
-	KUNIT_EXPECT_EQ(test, ctx->other.buffer_count, 1U);
+	u64 *handler1, *handler2;
+	ret = resource_alloc(client, "data1", &handler1);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_NOT_NULL(test, handler1);
+	
+	ret = resource_alloc(client, "data2", &handler2);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_NOT_NULL(test, handler2);
+	
+	KUNIT_EXPECT_PTR_NE(test, handler1, handler2);
+
+	ret = resource_clear(client, *handler1);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+
+	struct resource_object_buffer *buffer;
+	ret = resource_get(client, *handler1, &buffer);
+	KUNIT_EXPECT_EQ(test, ret, -ENOENT);
+	KUNIT_EXPECT_NULL(test, buffer);
+
+	ret = resource_get(client, *handler2, &buffer);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_NOT_NULL(test, buffer);
+	KUNIT_EXPECT_STREQ(test, buffer->data, "data2");
+
+	ret = resource_clear(client, *handler2);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+
+	ret = client_clear(client);
+	KUNIT_EXPECT_EQ(test, ret, 0);
 }
 
 static void resource_manager_test_client_quota(struct kunit *test)
 {
-	struct resource_manager *manager = test_manager(test);
-	struct registered_client *client = test_register_client(test, manager);
-	u64 handlers[RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT];
-	u64 extra = U64_MAX;
+	struct resource_manager_test_context *ctx = test->priv;
+	struct resource_manager *mgr = ctx->manager1;
+	KUNIT_ASSERT_NOT_NULL(test, mgr);
+	KUNIT_ASSERT_TRUE(test, mgr->active);
+	KUNIT_ASSERT_EQ(test, mgr->buffer_count, 0U);
 
-	for (unsigned int i = 0; i < ARRAY_SIZE(handlers); i++)
-		KUNIT_ASSERT_EQ(test, resource_alloc(client, "data", &handlers[i]), 0);
+	struct registered_client *client;
+	int ret = client_register(mgr, &client);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_NOT_NULL(test, client);
 
-	KUNIT_EXPECT_EQ(test, resource_alloc(client, "extra", &extra), -ENOMEM);
-	KUNIT_EXPECT_EQ(test, extra, U64_MAX);
-	KUNIT_EXPECT_EQ(test, client->generation_counter, ARRAY_SIZE(handlers));
-	KUNIT_EXPECT_EQ(test, client->resource_count, ARRAY_SIZE(handlers));
-	KUNIT_EXPECT_EQ(test, manager->buffer_count, ARRAY_SIZE(handlers));
+	for (unsigned int i = 0; i < RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT; i++) {
+		u64 *handler;
+		ret = resource_alloc(client, "data", &handler);
+		KUNIT_EXPECT_EQ(test, ret, 0);
+		KUNIT_EXPECT_NOT_NULL(test, handler);
+	}
 
-	KUNIT_ASSERT_EQ(test, resource_release(client, handlers[0]), 0);
-	KUNIT_EXPECT_EQ(test, resource_alloc(client, "extra", &extra), 0);
-	KUNIT_EXPECT_EQ(test, client->resource_count, ARRAY_SIZE(handlers));
-	KUNIT_EXPECT_EQ(test, manager->buffer_count, ARRAY_SIZE(handlers));
+	u64 *extra_handler;
+	ret = resource_alloc(client, "extra", &extra_handler);
+	KUNIT_EXPECT_EQ(test, ret, -EOVERFLOW);
+	KUNIT_EXPECT_NULL(test, extra_handler);
+
+	KUNIT_EXPECT_EQ(test, client->resource_count, RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT);
+
+	KUNIT_EXPECT_EQ(test, client_clear(client), 0);
 }
-
-#define CLIENTS_TO_FILL_MANAGER \
-	DIV_ROUND_UP(RESOURCE_MANAGER_MAX_OBJECTS, RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT)
 
 static void resource_manager_test_manager_quota(struct kunit *test)
 {
-	struct resource_manager *manager = test_manager(test);
-	struct registered_client *clients[CLIENTS_TO_FILL_MANAGER];
-	struct registered_client *extra = test_register_client(test, manager);
-	u64 handler;
+	struct resource_manager_test_context *ctx = test->priv;
+	struct resource_manager *mgr = ctx->manager1;
+	KUNIT_ASSERT_NOT_NULL(test, mgr);
+	KUNIT_ASSERT_TRUE(test, mgr->active);
+	KUNIT_ASSERT_EQ(test, mgr->buffer_count, 0U);
 
-	for (unsigned int i = 0; i < ARRAY_SIZE(clients); i++)
-		clients[i] = test_register_client(test, manager);
+	struct registered_client *clients[RESOURCE_MANAGER_MAX_OBJECTS / RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT];
+	for (unsigned int i = 0; i < ARRAY_SIZE(clients); i++) {
+		int ret = client_register(mgr, &clients[i]);
+		KUNIT_EXPECT_EQ(test, ret, 0);
+		KUNIT_EXPECT_NOT_NULL(test, clients[i]);
+	}
 
 	for (unsigned int i = 0; i < RESOURCE_MANAGER_MAX_OBJECTS; i++) {
 		unsigned int index = i / RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT;
-
-		KUNIT_ASSERT_EQ(test, resource_alloc(clients[index], "data", &handler), 0);
+		u64 *handler;
+		int ret = resource_alloc(clients[index], "data", &handler);
+		KUNIT_EXPECT_EQ(test, ret, 0);
+		KUNIT_EXPECT_NOT_NULL(test, handler);
 	}
 
-	handler = U64_MAX;
-	KUNIT_EXPECT_EQ(test, resource_alloc(extra, "extra", &handler), -ENOMEM);
-	KUNIT_EXPECT_EQ(test, handler, U64_MAX);
-	KUNIT_EXPECT_EQ(test, extra->resource_count, 0U);
-	KUNIT_EXPECT_EQ(test, extra->generation_counter, 0U);
-	KUNIT_EXPECT_TRUE(test, xa_empty(&extra->handlers));
-	KUNIT_EXPECT_EQ(test, manager->buffer_count, RESOURCE_MANAGER_MAX_OBJECTS);
+	u64 *extra_handler;
+	int ret = resource_alloc(clients[0], "extra", &extra_handler);
+	KUNIT_EXPECT_EQ(test, ret, -EOVERFLOW);
+	KUNIT_EXPECT_NULL(test, extra_handler);
 
-	KUNIT_ASSERT_EQ(test, unregister_client(clients[0]), 0);
-	KUNIT_EXPECT_EQ(test, manager->buffer_count,
-			RESOURCE_MANAGER_MAX_OBJECTS - RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT);
-	KUNIT_EXPECT_EQ(test, resource_alloc(extra, "extra", &handler), 0);
-	KUNIT_EXPECT_EQ(test, extra->resource_count, 1U);
+	for (unsigned int i = 0; i < ARRAY_SIZE(clients); i++)
+		KUNIT_EXPECT_EQ(test, client_clear(clients[i]), 0);
+
+	KUNIT_EXPECT_EQ(test, resource_manager_clear(mgr), 0);
+
+	ctx->manager1 = NULL;
 }
 
-enum resource_test_op {
-	TEST_REGISTER,
-	TEST_ALLOC,
-	TEST_GET,
-	TEST_RELEASE,
-	TEST_UNREGISTER,
+static void resource_manager_test_reference_lifetime(struct kunit *test)
+{
+	struct resource_manager_test_context *ctx = test->priv;
+	struct resource_manager *mgr = ctx->manager1;
+	KUNIT_ASSERT_NOT_NULL(test, mgr);
+	KUNIT_ASSERT_TRUE(test, mgr->active);
+	KUNIT_ASSERT_EQ(test, mgr->buffer_count, 0U);
+
+	struct registered_client *client;
+	int ret = client_register(mgr, &client);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_NOT_NULL(test, client);
+
+	u64 *handler;
+	ret = resource_alloc(client, "data", &handler);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_NOT_NULL(test, handler);
+
+	struct resource_object_buffer *buffer;
+	ret = resource_get(client, *handler, &buffer);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_NOT_NULL(test, buffer);
+
+	// Clear the client while the buffer is still referenced
+	KUNIT_EXPECT_EQ(test, client_clear(client), 0);
+	KUNIT_EXPECT_EQ(test, resource_manager_clear(mgr), 0);
+
+	// The buffer should still be valid
+	KUNIT_EXPECT_STREQ(test, buffer->data, "data");
+
+	object_buffer_put(buffer);
+
+	ctx->manager1 = NULL;
+}
+
+static void resource_manager_test_client_clear_with_buffers(struct kunit *test)
+{
+	struct resource_manager_test_context *ctx = test->priv;
+	struct resource_manager *mgr = ctx->manager1;
+	KUNIT_ASSERT_NOT_NULL(test, mgr);
+	KUNIT_ASSERT_TRUE(test, mgr->active);
+	KUNIT_ASSERT_EQ(test, mgr->buffer_count, 0U);
+
+	struct registered_client *client;
+	int ret = client_register(mgr, &client);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_NOT_NULL(test, client);
+
+	u64 *handler;
+	ret = resource_alloc(client, "data", &handler);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_NOT_NULL(test, handler);
+
+	struct resource_object_buffer *buffer;
+	ret = resource_get(client, *handler, &buffer);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_NOT_NULL(test, buffer);
+
+	// Clear the client while it still has allocated buffers
+	KUNIT_EXPECT_EQ(test, client_clear(client), 0);
+
+	// The manager should have no buffers after the client is cleared
+	KUNIT_EXPECT_EQ(test, mgr->buffer_count, 1U);
+
+	object_buffer_put(buffer);
+
+	KUNIT_EXPECT_EQ(test, mgr->buffer_count, 0U);
+
+	ctx->manager1 = NULL;
+}
+
+static void resource_manager_test_manager_clear_with_buffers(struct kunit *test)
+{
+	struct resource_manager_test_context *ctx = test->priv;
+	struct resource_manager *mgr = ctx->manager1;
+	KUNIT_ASSERT_NOT_NULL(test, mgr);
+	KUNIT_ASSERT_TRUE(test, mgr->active);
+	KUNIT_ASSERT_EQ(test, mgr->buffer_count, 0U);
+
+	struct registered_client *client;
+	int ret = client_register(mgr, &client);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_NOT_NULL(test, client);
+
+	u64 *handler;
+	ret = resource_alloc(client, "data", &handler);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_NOT_NULL(test, handler);
+
+	struct resource_object_buffer *buffer;
+	ret = resource_get(client, *handler, &buffer);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_NOT_NULL(test, buffer);
+
+	// Clear the manager while it still has allocated buffers
+	KUNIT_EXPECT_EQ(test, resource_manager_clear(mgr), 0);
+
+	// The buffer should still be valid
+	KUNIT_EXPECT_STREQ(test, buffer->data, "data");
+
+	object_buffer_put(buffer);
+
+	// Now the manager should have no buffers
+	KUNIT_EXPECT_EQ(test, mgr->buffer_count, 0U);
+
+	ctx->manager1 = NULL;
+}
+
+static void resource_manager_test_client_reference_lifetime(struct kunit *test)
+{
+	struct resource_manager_test_context *ctx = test->priv;
+	struct resource_manager *mgr = ctx->manager1;
+	KUNIT_ASSERT_NOT_NULL(test, mgr);
+	KUNIT_ASSERT_TRUE(test, mgr->active);
+	KUNIT_ASSERT_EQ(test, mgr->buffer_count, 0U);
+
+	struct registered_client *client;
+	int ret = client_register(mgr, &client);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_NOT_NULL(test, client);
+
+	u32 client_id = client->client_id;
+
+	client_get(client);
+	client_get(client);
+
+	u64 *handler;
+	ret = resource_alloc(client, "data", &handler);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_NOT_NULL(test, handler);
+
+	struct resource_object_buffer *buffer;
+	ret = resource_get(client, *handler, &buffer);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_NOT_NULL(test, buffer);
+
+	// Clear the client while it still has allocated buffers
+	KUNIT_EXPECT_EQ(test, client_clear(client), 0);
+
+	// The buffer should still be valid
+	KUNIT_EXPECT_STREQ(test, buffer->data, "data");
+	
+	object_buffer_put(buffer);
+
+	// Now the manager should have no buffers
+	KUNIT_EXPECT_EQ(test, mgr->buffer_count, 0U);
+
+	client_put(client);
+	client_put(client);
+
+	struct registered_client *found_client = xa_load(&mgr->clients, client_id);
+	KUNIT_EXPECT_NULL(test, found_client);
+
+	ctx->manager1 = NULL;
+}
+
+static void resource_manager_test_manager_reference_lifetime(struct kunit *test)
+{
+	struct resource_manager_test_context *ctx = test->priv;
+	struct resource_manager *mgr = ctx->manager1;
+	KUNIT_ASSERT_NOT_NULL(test, mgr);
+	KUNIT_ASSERT_TRUE(test, mgr->active);
+	KUNIT_ASSERT_EQ(test, mgr->buffer_count, 0U);
+
+	resource_manager_get(mgr);
+	resource_manager_get(mgr);
+
+	struct registered_client *client;
+	int ret = client_register(mgr, &client);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_NOT_NULL(test, client);
+
+	u64 *handler;
+	ret = resource_alloc(client, "new", &handler);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_NOT_NULL(test, handler);
+
+	struct resource_object_buffer *buffer;
+	ret = resource_get(client, *handler, &buffer);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_NOT_NULL(test, buffer);
+
+	// Clear the manager while it still has allocated buffers
+	KUNIT_EXPECT_EQ(test, resource_manager_clear(mgr), 0);
+
+	// The buffer should still be valid
+	KUNIT_EXPECT_STREQ(test, buffer->data, "new");
+
+	object_buffer_put(buffer);
+
+	// Now the manager should have no buffers
+	KUNIT_EXPECT_EQ(test, mgr->buffer_count, 0U);
+
+	resource_manager_put(mgr);
+	resource_manager_put(mgr);
+
+	KUNIT_EXPECT_FALSE(test, mgr->active);
+
+	ctx->manager1 = NULL;
+}
+
+enum resource_manager_worker_op {
+	MANAGER_GET,
+	MANAGER_PUT,
+	MANAGER_CLEAR,
+	CLIENT_REGISTER,
+	CLIENT_GET,
+	CLIENT_PUT,
+	CLIENT_CLEAR,
+	RESOURCE_ALLOC,
+	RESOURCE_GET,
+	RESOURCE_CLEAR,
+	OBJECT_BUFFER_GET,
+	OBJECT_BUFFER_PUT
 };
 
-struct resource_test_worker {
+struct resource_manager_worker {
 	struct resource_manager *manager;
 	struct registered_client *client;
-	struct completion *ready;
+	u64 *handler;
+	struct resource_object_buffer *buffer;
+	enum resource_manager_worker_op op;
+	char data[256];
+	int ret;
 	struct completion *start;
 	struct completion done;
-	enum resource_test_op op;
-	u64 handler;
-	unsigned int allocated;
-	int ret;
 };
 
-static int resource_test_check_data(struct registered_client *client, u64 handler)
+static int resource_manager_worker_thread(void *data)
 {
-	struct resource_object_buffer *buffer = NULL;
-	int ret;
+	struct resource_manager_worker *worker = data;
 
-	ret = resource_get(client, handler, &buffer);
-	if (ret)
-		return ret;
-	if (!buffer)
-		return -EINVAL;
+	wait_for_completion(worker->start);
 
-	ret = strcmp(buffer->data, "thread") ? -EINVAL : 0;
-	object_buffer_put(buffer);
-	return ret;
-}
-
-static int resource_test_thread(void *data)
-{
-	struct resource_test_worker *work = data;
-
-	complete(work->ready);
-	wait_for_completion(work->start);
-
-	switch (work->op) {
-	case TEST_REGISTER:
-		work->ret = register_client(work->manager, work->client);
+	switch (worker->op) {
+	case MANAGER_GET:
+		worker->ret = resource_manager_get(worker->manager);
 		break;
-	case TEST_ALLOC:
-		for (unsigned int i = 0; i < RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT; i++) {
-			u64 handler;
-
-			work->ret = resource_alloc(work->client, "thread", &handler);
-			if (work->ret)
-				break;
-			work->allocated++;
-			work->ret = resource_test_check_data(work->client, handler);
-			if (work->ret)
-				break;
-		}
+	case MANAGER_PUT:
+		worker->ret = resource_manager_put(worker->manager);
 		break;
-	case TEST_GET:
-		work->ret = resource_test_check_data(work->client, work->handler);
+	case MANAGER_CLEAR:
+		worker->ret = resource_manager_clear(worker->manager);
 		break;
-	case TEST_RELEASE:
-		work->ret = resource_release(work->client, work->handler);
+	case CLIENT_REGISTER:
+		worker->ret = client_register(worker->manager, &worker->client);
 		break;
-	case TEST_UNREGISTER:
-		work->ret = unregister_client(work->client);
+	case CLIENT_GET:
+		worker->ret = client_get(worker->client);
+		break;
+	case CLIENT_PUT:
+		worker->ret = client_put(worker->client);
+		break;
+	case CLIENT_CLEAR:
+		worker->ret = client_clear(worker->client);
+		break;
+	case RESOURCE_ALLOC:
+		worker->ret = resource_alloc(worker->client, worker->data, &worker->handler);
+		break;
+	case RESOURCE_GET:
+		worker->ret = resource_get(worker->client, *worker->handler, &worker->buffer);
+		break;
+	case OBJECT_BUFFER_GET:
+		worker->ret = object_buffer_get(worker->buffer);
+		break;
+	case OBJECT_BUFFER_PUT:
+		worker->ret = object_buffer_put(worker->buffer);
+		break;
+	case RESOURCE_CLEAR:
+		worker->ret = resource_clear(worker->client, *worker->handler);
+		break;
+	default:
+		worker->ret = -EINVAL;
 		break;
 	}
 
-	kthread_complete_and_exit(&work->done, 0);
+	kthread_complete_and_exit(&worker->done, 0);
 }
 
-static void test_run_workers(struct kunit *test, struct resource_test_worker *workers,
-			     unsigned int count)
+static unsigned int resource_manager_worker_run(struct resource_manager_worker *workers, size_t count)
 {
-	DECLARE_COMPLETION_ONSTACK(ready);
 	DECLARE_COMPLETION_ONSTACK(start);
 	unsigned int started;
 
 	for (started = 0; started < count; started++) {
-		struct resource_test_worker *work = &workers[started];
-
-		work->manager = test_manager(test);
-		work->ready = &ready;
-		work->start = &start;
-		init_completion(&work->done);
-		if (IS_ERR(kthread_run(resource_test_thread, work, "resource_test/%u", started)))
+		struct resource_manager_worker *worker = &workers[started];
+		
+		worker->start = &start;
+		init_completion(&worker->done);
+		if (IS_ERR(kthread_run(resource_manager_worker_thread, worker, "resource_manager_work/%u", started)))
 			break;
 	}
 
-	for (unsigned int i = 0; i < started; i++)
-		wait_for_completion(&ready);
 	complete_all(&start);
-	for (unsigned int i = 0; i < started; i++)
+	for (unsigned int i = 0; i < started; i++) {
 		wait_for_completion(&workers[i].done);
+	}
 
-	KUNIT_ASSERT_EQ(test, started, count);
+	return started;
 }
 
 static void resource_manager_test_concurrent_register(struct kunit *test)
 {
-	struct resource_manager *manager = test_manager(test);
-	struct resource_test_worker workers[4] = {};
+	struct resource_manager_test_context *ctx = test->priv;
+	struct resource_manager *mgr = ctx->manager1;
+	KUNIT_ASSERT_NOT_NULL(test, mgr);
+	KUNIT_ASSERT_TRUE(test, mgr->active);
+	KUNIT_ASSERT_EQ(test, mgr->buffer_count, 0U);
 
-	for (unsigned int i = 0; i < ARRAY_SIZE(workers); i++) {
-		workers[i].client = kunit_kzalloc(test, sizeof(*workers[i].client), GFP_KERNEL);
-		KUNIT_ASSERT_NOT_NULL(test, workers[i].client);
-		workers[i].op = TEST_REGISTER;
+	struct resource_manager_worker *workers = kunit_kcalloc(test, 10, sizeof(struct resource_manager_worker), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, workers);
+
+	for (unsigned int i = 0; i < 10; i++) {
+		workers[i].manager = mgr;
+		workers[i].op = CLIENT_REGISTER;
 	}
 
-	test_run_workers(test, workers, ARRAY_SIZE(workers));
-	for (unsigned int i = 0; i < ARRAY_SIZE(workers); i++) {
-		struct registered_client *client = workers[i].client;
-
+	KUNIT_ASSERT_EQ(test, resource_manager_worker_run(workers, 10), 10);
+	for (unsigned int i = 0; i < 10; i++) {
 		KUNIT_EXPECT_EQ(test, workers[i].ret, 0);
-		KUNIT_EXPECT_PTR_EQ(test, xa_load(&manager->clients, client->client_id), client);
+		KUNIT_EXPECT_NOT_NULL(test, workers[i].client);
 	}
 
-	KUNIT_EXPECT_EQ(test, manager->client_count, ARRAY_SIZE(workers));
+	unsigned int successful_registers = 0;
+	for (unsigned int i = 0; i < 10; i++) {
+		struct registered_client *client = workers[i].client;
+		struct registered_client *found_client = xa_load(&mgr->clients, client->client_id);
+		if (found_client == client)
+			successful_registers++;
+	}
+	KUNIT_EXPECT_EQ(test, successful_registers, 10);
+
+	for (unsigned int i = 0; i < 10; i++) {
+		client_clear(workers[i].client);
+	}
 }
 
-static void resource_manager_test_concurrent_client_quota(struct kunit *test)
+static void resource_manager_test_concurrent_manager_and_client_quota(struct kunit *test)
 {
-	struct resource_manager *manager = test_manager(test);
-	struct registered_client *client = test_register_client(test, manager);
-	struct resource_test_worker workers[4] = {};
-	unsigned int allocated = 0;
+	struct resource_manager_test_context *ctx = test->priv;
+	struct resource_manager *mgr = ctx->manager1;
+	KUNIT_ASSERT_NOT_NULL(test, mgr);
+	KUNIT_ASSERT_TRUE(test, mgr->active);
+	KUNIT_ASSERT_EQ(test, mgr->buffer_count, 0U);
 
-	for (unsigned int i = 0; i < ARRAY_SIZE(workers); i++) {
+	struct registered_client **clients = kunit_kcalloc(test, 10, sizeof(struct registered_client *), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, clients);
+	
+	struct resource_manager_worker *workers = kunit_kcalloc(test, 100, sizeof(struct resource_manager_worker), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, workers);
+	
+	for (unsigned int i = 0; i < 10; i++) {
+		int ret = client_register(mgr, &clients[i]);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		KUNIT_ASSERT_NOT_NULL(test, clients[i]);
+	}
+
+	for (unsigned int i = 0; i < 100; i++) {
+		workers[i].manager = mgr;
+		workers[i].client = clients[i % 10];
+		workers[i].op = RESOURCE_ALLOC;
+		snprintf(workers[i].data, RESOURCE_OBJECT_BUFFER_MAX_SIZE, "data_%u", i);
+	}
+
+	KUNIT_ASSERT_EQ(test, resource_manager_worker_run(workers, 100), 100);
+	unsigned int successful_allocs = 0;
+	for (unsigned int i = 0; i < 100; i++) {
+		if (workers[i].ret == 0)
+			successful_allocs++;
+	}
+	KUNIT_EXPECT_EQ(test, successful_allocs, RESOURCE_MANAGER_MAX_OBJECTS);
+
+	unsigned int total_buffers = 0;
+	for (unsigned int i = 0; i < 10; i++) {
+		total_buffers += clients[i]->resource_count;
+	}
+	KUNIT_EXPECT_EQ(test, total_buffers, RESOURCE_MANAGER_MAX_OBJECTS);
+
+	for (unsigned int i = 0; i < 100; i++) {
+		if (workers[i].ret == 0)
+			resource_clear(workers[i].client, *workers[i].handler);
+	}
+
+	for (unsigned int i = 0; i < 10; i++) {
+		KUNIT_EXPECT_EQ(test, client_clear(clients[i]), 0);
+	}
+}
+
+static void resource_manager_test_concurrent_resource_get_and_clear(struct kunit *test)
+{
+	struct resource_manager_test_context *ctx = test->priv;
+	struct resource_manager *mgr = ctx->manager1;
+	KUNIT_ASSERT_NOT_NULL(test, mgr);
+	KUNIT_ASSERT_TRUE(test, mgr->active);
+	KUNIT_ASSERT_EQ(test, mgr->buffer_count, 0U);
+
+	struct registered_client *client;
+	int ret = client_register(mgr, &client);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_NOT_NULL(test, client);
+	KUNIT_ASSERT_EQ(test, client->resource_count, 0U);
+	KUNIT_ASSERT_TRUE(test, client->active);
+
+	u64 **handlers = kunit_kcalloc(test, RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT, sizeof(u64 *), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, handlers);
+
+	struct resource_manager_worker *workers = kunit_kcalloc(test, RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT * 2, sizeof(struct resource_manager_worker), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, workers);
+
+	for (unsigned int i = 0; i < RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT; i++) {
+		ret = resource_alloc(client, "data", &handlers[i]);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		KUNIT_ASSERT_NOT_NULL(test, handlers[i]);
+	}
+
+	for (unsigned int i = 0; i < RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT; i++) {
+		workers[i].manager = mgr;
 		workers[i].client = client;
-		workers[i].op = TEST_ALLOC;
+		workers[i].handler = handlers[i];
+		workers[i].op = RESOURCE_GET;
+		workers[i + RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT].manager = mgr;
+		workers[i + RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT].client = client;
+		workers[i + RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT].handler = handlers[i];
+		workers[i + RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT].op = RESOURCE_CLEAR;
 	}
 
-	test_run_workers(test, workers, ARRAY_SIZE(workers));
-	for (unsigned int i = 0; i < ARRAY_SIZE(workers); i++) {
-		struct resource_test_worker *work = &workers[i];
-		bool filled = work->allocated == RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT;
-
-		KUNIT_EXPECT_EQ(test, work->ret, filled ? 0 : -ENOMEM);
-		allocated += work->allocated;
+	KUNIT_ASSERT_EQ(test, resource_manager_worker_run(workers, RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT * 2), RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT * 2);
+	unsigned int successful_gets = 0;
+	unsigned int successful_clears = 0;
+	for (unsigned int i = 0; i < RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT * 2; i++) {
+		if (workers[i].op == RESOURCE_CLEAR && workers[i].ret == 0)
+			successful_clears++;
+		else if (workers[i].op == RESOURCE_GET && workers[i].ret == 0 && workers[i].buffer)
+			successful_gets++;
 	}
+	KUNIT_EXPECT_EQ(test, successful_clears, RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT);
+	KUNIT_EXPECT_EQ(test, successful_gets, client->resource_count);
+	KUNIT_EXPECT_EQ(test, successful_gets, mgr->buffer_count);
 
-	KUNIT_EXPECT_EQ(test, allocated, RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT);
-	KUNIT_EXPECT_EQ(test, client->resource_count, allocated);
-	KUNIT_EXPECT_EQ(test, client->generation_counter, allocated);
-	KUNIT_EXPECT_EQ(test, manager->buffer_count, allocated);
-}
-
-static void resource_manager_test_concurrent_manager_quota(struct kunit *test)
-{
-	struct resource_manager *manager = test_manager(test);
-	struct resource_test_worker workers[CLIENTS_TO_FILL_MANAGER + 1] = {};
-	unsigned int allocated = 0;
-
-	for (unsigned int i = 0; i < ARRAY_SIZE(workers); i++) {
-		workers[i].client = test_register_client(test, manager);
-		workers[i].op = TEST_ALLOC;
-	}
-
-	test_run_workers(test, workers, ARRAY_SIZE(workers));
-	for (unsigned int i = 0; i < ARRAY_SIZE(workers); i++) {
-		struct resource_test_worker *work = &workers[i];
-		bool filled = work->allocated == RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT;
-
-		KUNIT_EXPECT_EQ(test, work->ret, filled ? 0 : -ENOMEM);
-		KUNIT_EXPECT_EQ(test, work->client->resource_count, work->allocated);
-		allocated += work->allocated;
-	}
-
-	KUNIT_EXPECT_EQ(test, allocated, RESOURCE_MANAGER_MAX_OBJECTS);
-	KUNIT_EXPECT_EQ(test, manager->buffer_count, allocated);
-}
-
-static void resource_manager_test_concurrent_get_release(struct kunit *test)
-{
-	struct resource_manager *manager = test_manager(test);
-	struct registered_client *client = test_register_client(test, manager);
-
-	for (unsigned int i = 0; i < 16; i++) {
-		struct resource_test_worker workers[] = {
-			{ .client = client, .op = TEST_GET },
-			{ .client = client, .op = TEST_GET },
-			{ .client = client, .op = TEST_RELEASE },
-			{ .client = client, .op = TEST_RELEASE },
-		};
-		unsigned int released = 0;
-		u64 handler;
-
-		KUNIT_ASSERT_EQ(test, resource_alloc(client, "thread", &handler), 0);
-		for (unsigned int j = 0; j < ARRAY_SIZE(workers); j++)
-			workers[j].handler = handler;
-
-		test_run_workers(test, workers, ARRAY_SIZE(workers));
-		for (unsigned int j = 0; j < ARRAY_SIZE(workers); j++) {
-			KUNIT_EXPECT_TRUE(test, !workers[j].ret || workers[j].ret == -ENOENT);
-			if (workers[j].op == TEST_RELEASE && !workers[j].ret)
-				released++;
+	for (unsigned int i = 0; i < RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT * 2; i++) {
+		if (workers[i].op == RESOURCE_GET && workers[i].ret == 0 && workers[i].buffer) {
+			object_buffer_put(workers[i].buffer);
+			resource_clear(client, *workers[i].handler);
 		}
-
-		KUNIT_EXPECT_EQ(test, released, 1U);
-		KUNIT_EXPECT_TRUE(test, xa_empty(&client->handlers));
-		KUNIT_EXPECT_EQ(test, client->resource_count, 0U);
-		KUNIT_EXPECT_EQ(test, manager->buffer_count, 0U);
-	}
-}
-
-static void resource_manager_test_concurrent_unregister(struct kunit *test)
-{
-	struct resource_manager *manager = test_manager(test);
-	struct registered_client *client = test_register_client(test, manager);
-	struct resource_test_worker workers[] = {
-		{ .client = client, .op = TEST_ALLOC },
-		{ .client = client, .op = TEST_GET },
-		{ .client = client, .op = TEST_UNREGISTER },
-		{ .client = client, .op = TEST_UNREGISTER },
-	};
-	struct resource_object_buffer *held;
-	unsigned int unregistered = 0;
-	u64 handler;
-
-	KUNIT_ASSERT_EQ(test, resource_alloc(client, "thread", &handler), 0);
-	held = test_get_buffer(test, client, handler);
-	for (unsigned int i = 0; i < ARRAY_SIZE(workers); i++)
-		workers[i].handler = handler;
-
-	test_run_workers(test, workers, ARRAY_SIZE(workers));
-	for (unsigned int i = 0; i < ARRAY_SIZE(workers); i++) {
-		struct resource_test_worker *work = &workers[i];
-
-		if (work->ret == -ENOMEM && work->op == TEST_ALLOC) {
-			KUNIT_EXPECT_EQ(test, work->allocated,
-					RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT - 1);
-			continue;
-		}
-		KUNIT_EXPECT_TRUE(test, !work->ret || work->ret == -ENOENT);
-		if (work->op == TEST_UNREGISTER && !work->ret)
-			unregistered++;
 	}
 
-	KUNIT_EXPECT_EQ(test, unregistered, 1U);
-	KUNIT_EXPECT_TRUE(test, xa_empty(&client->handlers));
-	KUNIT_EXPECT_TRUE(test, xa_empty(&manager->clients));
 	KUNIT_EXPECT_EQ(test, client->resource_count, 0U);
-	KUNIT_EXPECT_EQ(test, manager->buffer_count, 0U);
-	KUNIT_EXPECT_EQ(test, manager->client_count, 0U);
-	KUNIT_EXPECT_EQ(test, kref_read(&held->refcount), 1U);
-	KUNIT_EXPECT_STREQ(test, held->data, "thread");
+	KUNIT_EXPECT_EQ(test, mgr->buffer_count, 0U);
+
+	KUNIT_EXPECT_EQ(test, client_clear(client), 0);
 }
+
+static void resource_manager_test_concurrent_resource_alloc_and_clear(struct kunit *test)
+{
+	struct resource_manager_test_context *ctx = test->priv;
+	struct resource_manager *mgr = ctx->manager1;
+	KUNIT_ASSERT_NOT_NULL(test, mgr);
+	KUNIT_ASSERT_TRUE(test, mgr->active);
+	KUNIT_ASSERT_EQ(test, mgr->buffer_count, 0U);
+
+	struct registered_client *client;
+	int ret = client_register(mgr, &client);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_NOT_NULL(test, client);
+	KUNIT_ASSERT_EQ(test, client->resource_count, 0U);
+	KUNIT_ASSERT_TRUE(test, client->active);
+
+	struct resource_manager_worker *workers = kunit_kcalloc(test, RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT * 2, sizeof(struct resource_manager_worker), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, workers);
+
+	for (unsigned int i = 0; i < RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT; i++) {
+		workers[i].manager = mgr;
+		workers[i].client = client;
+		workers[i].op = RESOURCE_ALLOC;
+		snprintf(workers[i].data, RESOURCE_OBJECT_BUFFER_MAX_SIZE, "data_%u", i);
+		workers[i + RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT].manager = mgr;
+		workers[i + RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT].client = client;
+		workers[i + RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT].op = CLIENT_CLEAR;
+		client_get(client);
+		client_get(client); 
+	}
+
+	KUNIT_ASSERT_EQ(test, resource_manager_worker_run(workers, RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT * 2), RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT * 2);
+	unsigned int successful_allocs = 0;
+	unsigned int successful_clears = 0;
+	for (unsigned int i = 0; i < RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT * 2; i++) {
+		if (workers[i].op == RESOURCE_ALLOC && workers[i].ret == 0)
+			successful_allocs++;
+		else if (workers[i].op == CLIENT_CLEAR && workers[i].ret == 0)
+			successful_clears++;
+	}
+
+	KUNIT_EXPECT_EQ(test, successful_clears, RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT);
+
+	for (unsigned int i = 0; i < RESOURCE_OBJECT_BUFFER_MAX_PER_CLIENT * 2; i++) {
+		if (workers[i].op == RESOURCE_ALLOC && workers[i].ret == 0 && workers[i].handler)
+			resource_clear(client, *workers[i].handler);
+	}
+
+	client_clear(client);
+}
+
+#ifdef CONFIG_FAILSLAB
+
+static void resource_manager_test_manager_init_failure(struct kunit *test)
+{
+	struct resource_manager *mgr;
+
+	current->fail_nth = 1;
+	int ret = resource_manager_init(&mgr);
+	current->fail_nth = 0;
+
+	KUNIT_ASSERT_EQ(test, ret, -ENOMEM);
+	KUNIT_ASSERT_PTR_EQ(test, mgr, NULL);
+}
+
+static void resource_manager_test_client_register_failure(struct kunit *test)
+{
+	struct resource_manager_test_context *ctx = test->priv;
+	struct resource_manager *mgr = ctx->manager1;
+	struct registered_client *client;
+
+	current->fail_nth = 1;
+	int ret = client_register(mgr, &client);
+	current->fail_nth = 0;
+
+	KUNIT_ASSERT_EQ(test, ret, -ENOMEM);
+	KUNIT_ASSERT_PTR_EQ(test, client, NULL);
+}
+
+static void resource_manager_test_resource_alloc_failure(struct kunit *test)
+{
+	struct resource_manager_test_context *ctx = test->priv;
+	struct resource_manager *mgr = ctx->manager1;
+	struct registered_client *client;
+	u64 *handler;
+	
+	int ret = client_register(mgr, &client);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_NOT_NULL(test, client);
+
+	current->fail_nth = 1; // failed alloc buffer
+	ret = resource_alloc(client, "data", &handler);
+	current->fail_nth = 0;
+	KUNIT_ASSERT_EQ(test, ret, -ENOMEM);
+	KUNIT_ASSERT_PTR_EQ(test, handler, NULL);
+
+	current->fail_nth = 3; // failed alloc handler
+	ret = resource_alloc(client, "data", &handler);
+	current->fail_nth = 0;
+	KUNIT_ASSERT_EQ(test, ret, -ENOMEM);
+	KUNIT_ASSERT_PTR_EQ(test, handler, NULL);
+
+	client_clear(client);
+}
+
+#endif
 
 static struct kunit_case resource_manager_test_cases[] = {
 	KUNIT_CASE(resource_manager_test_register),
@@ -664,18 +989,25 @@ static struct kunit_case resource_manager_test_cases[] = {
 	KUNIT_CASE(resource_manager_test_release),
 	KUNIT_CASE(resource_manager_test_invalid_inputs),
 	KUNIT_CASE(resource_manager_test_handle_reuse),
-	KUNIT_CASE(resource_manager_test_reference_lifetime),
-	KUNIT_CASE(resource_manager_test_unregister_with_buffers),
-	KUNIT_CASE(resource_manager_test_isolation),
 	KUNIT_CASE(resource_manager_test_client_quota),
 	KUNIT_CASE(resource_manager_test_manager_quota),
+	KUNIT_CASE(resource_manager_test_reference_lifetime),
+	KUNIT_CASE(resource_manager_test_client_clear_with_buffers),
+	KUNIT_CASE(resource_manager_test_manager_clear_with_buffers),
+	KUNIT_CASE(resource_manager_test_client_reference_lifetime),
+	KUNIT_CASE(resource_manager_test_manager_reference_lifetime),
 	KUNIT_CASE(resource_manager_test_concurrent_register),
-	KUNIT_CASE(resource_manager_test_concurrent_client_quota),
-	KUNIT_CASE(resource_manager_test_concurrent_manager_quota),
-	KUNIT_CASE(resource_manager_test_concurrent_get_release),
-	KUNIT_CASE(resource_manager_test_concurrent_unregister),
+	KUNIT_CASE(resource_manager_test_concurrent_manager_and_client_quota),
+	KUNIT_CASE(resource_manager_test_concurrent_resource_get_and_clear),
+	KUNIT_CASE(resource_manager_test_concurrent_resource_alloc_and_clear),
+	#ifdef CONFIG_FAILSLAB
+	KUNIT_CASE(resource_manager_test_manager_init_failure),
+	KUNIT_CASE(resource_manager_test_client_register_failure),
+	KUNIT_CASE(resource_manager_test_resource_alloc_failure),
+	#endif
 	{}
 };
+
 
 static struct kunit_suite resource_manager_test_suite = {
 	.name = "resource_manager",
